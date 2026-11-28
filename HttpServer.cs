@@ -658,6 +658,8 @@ function saveProgress(){
 async function openReader(path, keepPage){
   const ov=document.getElementById('readerOverlay');
   ov.classList.add('open'); ov.classList.remove('r-hidden');
+  const body=document.getElementById('rBody');
+  body.onscroll=null; body.scrollTop=0;
   const r=await fetch('/api/comic/info?path='+encodeURIComponent(path));
   rInfo=await r.json();
   if(!rInfo.pages||!rInfo.pages.length){toast('该目录或压缩包内没有图片');closeReader();return;}
@@ -697,15 +699,19 @@ function renderReaderBody(){
   document.getElementById('rPageTxt').textContent=(rPage+1)+'/'+rInfo.pages.length;
   const body=document.getElementById('rBody');
   if(rMode==='webtoon'){
+    body.onscroll=null;
     body.innerHTML='<div class=""r-webtoon"" onclick=""toggleBars()"">'+rInfo.pages.map((u,i)=>`<img loading=""lazy"" data-idx=""${i}"" src=""${u}"">`).join('')+'</div>';
-    body.onscroll=()=>{
-      const imgs=body.querySelectorAll('img');
-      for(let i=0;i<imgs.length;i++){
-        const rc=imgs[i].getBoundingClientRect();
-        if(rc.bottom>100){rPage=i;sl.value=i+1;document.getElementById('rPageTxt').textContent=(i+1)+'/'+rInfo.pages.length;saveProgress();break;}
-      }
-    };
+    body.scrollTop=0;
     if(rPage>0){const t=body.querySelectorAll('img')[rPage];if(t)setTimeout(()=>t.scrollIntoView(),120);}
+    setTimeout(()=>{
+      body.onscroll=()=>{
+        const imgs=body.querySelectorAll('img');
+        for(let i=0;i<imgs.length;i++){
+          const rc=imgs[i].getBoundingClientRect();
+          if(rc.bottom>100){rPage=i;sl.value=i+1;document.getElementById('rPageTxt').textContent=(i+1)+'/'+rInfo.pages.length;saveProgress();break;}
+        }
+      };
+    },150);
   }else{
     body.onscroll=null;
     body.innerHTML=`<div class=""r-page-box"" id=""rPageBox""><img id=""rCurImg"" src=""${rInfo.pages[rPage]}""></div>`;
