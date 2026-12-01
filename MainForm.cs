@@ -24,6 +24,8 @@ namespace KTLanDrop
         private Button _btnToggle;
         private Label _lblFwStatus;
         private Button _btnFw;
+        private Button _btnSunshine;
+        private Button _btnSunshineManual;
         private TextBox _txtUrl;
         private PictureBox _picQr;
         private TextBox _txtShareDir;
@@ -49,8 +51,8 @@ namespace KTLanDrop
         private void InitializeUi()
         {
             Text = "KTLanDrop · 电脑 ↔ iPad 局域网互传";
-            Size = new Size(960, 650);
-            MinimumSize = new Size(880, 580);
+            Size = new Size(1040, 660);
+            MinimumSize = new Size(940, 580);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(244, 246, 249);
             Font = new Font("Microsoft YaHei UI", 9.5f);
@@ -106,6 +108,18 @@ namespace KTLanDrop
             _btnFw.Margin = new Padding(0, 0, 10, 0);
             _btnFw.Click += BtnFw_Click;
 
+            _btnSunshineManual = CreateFlatButton("Sunshine改手动", Color.FromArgb(254, 243, 199), Color.FromArgb(180, 83, 9));
+            _btnSunshineManual.Size = new Size(118, 34);
+            _btnSunshineManual.Margin = new Padding(0, 0, 8, 0);
+            _btnSunshineManual.Visible = false;
+            _btnSunshineManual.Click += BtnSunshineManual_Click;
+
+            _btnSunshine = CreateFlatButton("🎮 开启串流", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
+            _btnSunshine.Size = new Size(134, 34);
+            _btnSunshine.Margin = new Padding(0, 0, 10, 0);
+            _btnSunshine.Visible = false;
+            _btnSunshine.Click += BtnSunshine_Click;
+
             _btnToggle = CreateFlatButton("停止服务", Color.FromArgb(239, 68, 68), Color.White);
             _btnToggle.Size = new Size(96, 34);
             _btnToggle.Margin = new Padding(0);
@@ -113,6 +127,8 @@ namespace KTLanDrop
 
             headerRight.Controls.Add(_lblFwStatus);
             headerRight.Controls.Add(_btnFw);
+            headerRight.Controls.Add(_btnSunshineManual);
+            headerRight.Controls.Add(_btnSunshine);
             headerRight.Controls.Add(_btnToggle);
 
             header.Controls.Add(headerRight);
@@ -431,6 +447,59 @@ namespace KTLanDrop
             bool ok = FirewallHelper.IsFirewallRulePresent(_port);
             _lblFwStatus.Text = ok ? "🛡️ 防火墙已放行 (局域网)" : "⚠️ 未配置防火墙规则";
             _lblFwStatus.ForeColor = ok ? Color.FromArgb(22, 163, 74) : Color.FromArgb(217, 119, 6);
+
+            RefreshSunshineUi();
+        }
+
+        private void RefreshSunshineUi()
+        {
+            SunshineState st = SunshineHelper.GetState();
+            _btnSunshine.Visible = st.Installed;
+            if (!st.Installed)
+            {
+                _btnSunshineManual.Visible = false;
+                return;
+            }
+            _btnSunshineManual.Visible = !st.IsManual;
+            if (st.IsRunning)
+            {
+                _btnSunshine.Text = "🎮 串流中 (点击关闭)";
+                _btnSunshine.BackColor = Color.FromArgb(22, 163, 74);
+                _btnSunshine.ForeColor = Color.White;
+            }
+            else
+            {
+                _btnSunshine.Text = "🎮 开启串流 (已关)";
+                _btnSunshine.BackColor = Color.FromArgb(241, 245, 249);
+                _btnSunshine.ForeColor = Color.FromArgb(30, 41, 59);
+            }
+        }
+
+        private void BtnSunshine_Click(object sender, EventArgs e)
+        {
+            SunshineState st = SunshineHelper.GetState();
+            if (!st.Installed) return;
+            string err;
+            if (!SunshineHelper.SetRunningWithUac(!st.IsRunning, out err))
+            {
+                if (!string.IsNullOrEmpty(err))
+                    MessageBox.Show("切换 Sunshine 服务失败：" + err, "KTLanDrop", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            RefreshSunshineUi();
+        }
+
+        private void BtnSunshineManual_Click(object sender, EventArgs e)
+        {
+            string err;
+            if (SunshineHelper.SetManualAndStopWithUac(out err))
+            {
+                RefreshSunshineUi();
+                MessageBox.Show("已将 SunshineService 设为手动启动并停止服务，以后开机不再自启！", "KTLanDrop", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            else if (!string.IsNullOrEmpty(err))
+            {
+                MessageBox.Show("设置失败：" + err, "KTLanDrop", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void BtnFw_Click(object sender, EventArgs e)
@@ -503,6 +572,16 @@ namespace KTLanDrop
         {
             SaveSettings();
             StopServer();
+            SunshineState st = SunshineHelper.GetState();
+            if (st.Installed && st.IsRunning)
+            {
+                DialogResult dr = MessageBox.Show("Sunshine 串流服务仍在运行，是否顺便关闭？", "KTLanDrop", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (dr == DialogResult.Yes)
+                {
+                    string err;
+                    SunshineHelper.SetRunningWithUac(false, out err);
+                }
+            }
             base.OnFormClosing(e);
         }
 
