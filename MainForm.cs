@@ -41,6 +41,7 @@ namespace KTLanDrop
             LoadSettings();
 
             InitializeUi();
+            Application.AddMessageFilter(new ChatWheelFilter(_chatFlow));
             StartServer(autoFallbackPort: true);
             RefreshNetworkAndFirewall();
         }
@@ -188,7 +189,7 @@ namespace KTLanDrop
             chatHeader.Controls.AddRange(new Control[] { lblChatTitle, btnClearChat });
 
             _chatFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Color.FromArgb(248, 250, 252), Padding = new Padding(12) };
-            _chatFlow.SizeChanged += (s, e) => { foreach (Control c in _chatFlow.Controls) c.Width = Math.Max(200, _chatFlow.ClientSize.Width - 28); };
+            _chatFlow.SizeChanged += (s, e) => RelayoutChatCards();
 
             Panel chatBottom = new Panel { Dock = DockStyle.Bottom, Height = 82, BackColor = Color.White, Padding = new Padding(12) };
             chatBottom.Paint += (s, e) => e.Graphics.DrawLine(new Pen(Color.FromArgb(228, 228, 231)), 0, 0, chatBottom.Width, 0);
@@ -220,46 +221,149 @@ namespace KTLanDrop
             _server.AddMessage("电脑", txt);
         }
 
+        private const int CollapsedTextHeight = 112;
+
         private void AddMessageCard(ChatMessage msg)
         {
             if (InvokeRequired) { BeginInvoke(new Action<ChatMessage>(AddMessageCard), msg); return; }
 
             bool isPc = msg.Sender == "电脑";
+            string displayTxt = (msg.Text ?? "").Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+            Color cardBg = isPc ? Color.FromArgb(239, 246, 255) : Color.White;
+            Color borderColor = isPc ? Color.FromArgb(191, 219, 254) : Color.FromArgb(226, 232, 240);
+
+            int cardWidth = Math.Max(220, _chatFlow.ClientSize.Width - 32);
             Panel card = new Panel
             {
-                Width = Math.Max(200, _chatFlow.ClientSize.Width - 28),
-                BackColor = isPc ? Color.FromArgb(239, 246, 255) : Color.White,
-                Padding = new Padding(10),
-                Margin = new Padding(0, 0, 0, 8)
+                Width = cardWidth,
+                BackColor = cardBg,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            card.Paint += (s, e) => e.Graphics.DrawRectangle(new Pen(borderColor), 0, 0, card.Width - 1, card.Height - 1);
+
+            Label lblMeta = new Label
+            {
+                Text = (isPc ? "💻 电脑" : "📱 iPad") + " · " + msg.Time,
+                ForeColor = isPc ? Color.FromArgb(37, 99, 235) : Color.FromArgb(100, 116, 139),
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+                AutoSize = true,
+                Location = new Point(12, 9)
             };
 
-            Label lblMeta = new Label { Text = msg.Sender + " · " + msg.Time, ForeColor = Color.FromArgb(113, 113, 122), Font = new Font("Microsoft YaHei UI", 8.5f), AutoSize = true, Location = new Point(10, 8) };
             Button btnCopy = CreateFlatButton("复制", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
-            btnCopy.Size = new Size(54, 24);
+            btnCopy.Size = new Size(56, 24);
             btnCopy.Font = new Font("Microsoft YaHei UI", 8.5f);
             btnCopy.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            btnCopy.Location = new Point(card.Width - 64, 5);
-            btnCopy.Click += (s, e) => { Clipboard.SetText(msg.Text); btnCopy.Text = "已复制"; };
+            btnCopy.Location = new Point(card.Width - 68, 6);
+            btnCopy.Click += (s, e) => { Clipboard.SetText(msg.Text ?? ""); btnCopy.Text = "已复制"; };
 
             TextBox txtBody = new TextBox
             {
-                Text = msg.Text,
+                Text = displayTxt,
                 ReadOnly = true,
                 Multiline = true,
+                WordWrap = true,
                 BorderStyle = BorderStyle.None,
-                BackColor = card.BackColor,
+                BackColor = cardBg,
                 ForeColor = Color.FromArgb(24, 24, 27),
-                Location = new Point(10, 32),
+                Font = new Font("Microsoft YaHei UI", 9.5f),
+                Location = new Point(12, 36),
                 Width = card.Width - 24,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
-            Size measured = TextRenderer.MeasureText(msg.Text, txtBody.Font, new Size(txtBody.Width, int.MaxValue), TextFormatFlags.WordBreak);
-            txtBody.Height = Math.Max(22, measured.Height + 6);
-            card.Height = txtBody.Bottom + 10;
 
-            card.Controls.AddRange(new Control[] { lblMeta, btnCopy, txtBody });
+            Button btnExpand = CreateFlatButton("展开全文 ▼", Color.FromArgb(241, 245, 249), Color.FromArgb(37, 99, 235));
+            btnExpand.Size = new Size(84, 24);
+            btnExpand.Font = new Font("Microsoft YaHei UI", 8.5f);
+            btnExpand.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnExpand.Location = new Point(card.Width - 158, 6);
+            btnExpand.Visible = false;
+
+            bool isExpanded = false;
+            Action updateLayout = () =>
+            {
+                int txtW = Math.Max(120, card.Width - 24);
+                txtBody.Width = txtW;
+                Size measured = TextRenderer.MeasureText(
+                    string.IsNullOrEmpty(displayTxt) ? " " : displayTxt,
+                    txtBody.Font,
+                    new Size(txtW, int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+                int fullH = Math.Max(22, measured.Height + 6);
+                bool needCollapse = fullH > CollapsedTextHeight + 18;
+                btnExpand.Visible = needCollapse;
+                if (needCollapse && !isExpanded)
+                {
+                    txtBody.Height = CollapsedTextHeight;
+                    btnExpand.Text = "展开全文 ▼";
+                }
+                else
+                {
+                    txtBody.Height = fullH;
+                    btnExpand.Text = "收起 ▲";
+                }
+                card.Height = txtBody.Bottom + 10;
+            };
+
+            btnExpand.Click += (s, e) =>
+            {
+                isExpanded = !isExpanded;
+                _chatFlow.SuspendLayout();
+                updateLayout();
+                _chatFlow.ResumeLayout(true);
+            };
+
+            card.Tag = updateLayout;
+            updateLayout();
+
+            card.Controls.AddRange(new Control[] { lblMeta, btnExpand, btnCopy, txtBody });
             _chatFlow.Controls.Add(card);
             _chatFlow.ScrollControlIntoView(card);
+        }
+
+        private void RelayoutChatCards()
+        {
+            int targetW = Math.Max(220, _chatFlow.ClientSize.Width - 32);
+            _chatFlow.SuspendLayout();
+            foreach (Control c in _chatFlow.Controls)
+            {
+                c.Width = targetW;
+                Action act = c.Tag as Action;
+                if (act != null) act();
+            }
+            _chatFlow.ResumeLayout(true);
+        }
+
+        private class ChatWheelFilter : IMessageFilter
+        {
+            private readonly FlowLayoutPanel _panel;
+            private const int WM_MOUSEWHEEL = 0x020A;
+
+            public ChatWheelFilter(FlowLayoutPanel panel)
+            {
+                _panel = panel;
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != WM_MOUSEWHEEL || _panel.IsDisposed || !_panel.Visible) return false;
+                Point pt = Cursor.Position;
+                Rectangle rect = _panel.RectangleToScreen(_panel.ClientRectangle);
+                if (!rect.Contains(pt)) return false;
+
+                int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                if (_panel.VerticalScroll.Visible)
+                {
+                    int step = -(delta / 120) * 48;
+                    int next = Math.Max(_panel.VerticalScroll.Minimum,
+                        Math.Min(_panel.VerticalScroll.Maximum - _panel.VerticalScroll.LargeChange + 1,
+                        _panel.VerticalScroll.Value + step));
+                    _panel.VerticalScroll.Value = Math.Max(0, next);
+                    _panel.PerformLayout();
+                    return true;
+                }
+                return false;
+            }
         }
 
         private void StartServer(bool autoFallbackPort)
