@@ -43,7 +43,7 @@ namespace KTLanDrop
 
         public static bool SetManualAndStopWithUac(out string error)
         {
-            string cmd = "/c sc config " + ServiceName + " start= demand & net stop " + ServiceName;
+            string cmd = "/c sc config " + ServiceName + " start= demand && (net stop " + ServiceName + " >nul 2>&1 || exit /b 0)";
             return RunElevatedCmd(cmd, out error);
         }
 
