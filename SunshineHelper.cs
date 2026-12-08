@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.ServiceProcess;
+using System.Text;
 
 namespace KTLanDrop
 {
@@ -16,79 +18,133 @@ namespace KTLanDrop
 
         public static SunshineState GetState()
         {
-            SunshineState state = new SunshineState();
-            try
+            ServiceControllerStatus status;
+            string error;
+            if (!TryGetStatus(out status, out error)) return new SunshineState();
+
+            return new SunshineState
             {
-                string qOut = RunSc("query " + ServiceName);
-                if (string.IsNullOrEmpty(qOut) || qOut.IndexOf("1060", StringComparison.Ordinal) >= 0)
-                    return state;
-
-                state.Installed = true;
-                state.IsRunning = qOut.IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                string cOut = RunSc("qc " + ServiceName);
-                state.IsManual = cOut != null && cOut.IndexOf("DEMAND_START", StringComparison.OrdinalIgnoreCase) >= 0;
-            }
-            catch { }
-            return state;
+                Installed = true,
+                IsRunning = status == ServiceControllerStatus.Running,
+                IsManual = IsManualStart()
+            };
         }
 
         public static bool SetRunningWithUac(bool start, out string error)
         {
-            string cmd = start
-                ? "/c net start " + ServiceName
-                : "/c net stop " + ServiceName;
-            return RunElevatedCmd(cmd, out error);
+            ServiceControllerStatus desired = start ? ServiceControllerStatus.Running : ServiceControllerStatus.Stopped;
+            ServiceControllerStatus status;
+            if (!TryGetStatus(out status, out error)) return false;
+            if (status == desired) return true;
+
+            string command = start ? "net start " : "net stop ";
+            if (!RunElevatedCmd(command + ServiceName, out error)) return false;
+            return VerifyStatus(desired, out error);
+        }
+
+        public static bool SetManualStartWithUac(out string error)
+        {
+            if (!RunElevatedCmd("sc config " + ServiceName + " start= demand", out error)) return false;
+            return VerifyManualStart(out error);
         }
 
         public static bool SetManualAndStopWithUac(out string error)
         {
-            string cmd = "/c sc config " + ServiceName + " start= demand && (net stop " + ServiceName + " >nul 2>&1 || exit /b 0)";
-            return RunElevatedCmd(cmd, out error);
+            ServiceControllerStatus status;
+            if (!TryGetStatus(out status, out error)) return false;
+            if (status == ServiceControllerStatus.Stopped) return SetManualStartWithUac(out error);
+
+            string command = "sc config " + ServiceName + " start= demand && net stop " + ServiceName;
+            if (!RunElevatedCmd(command, out error)) return false;
+            return VerifyManualStart(out error) && VerifyStatus(ServiceControllerStatus.Stopped, out error);
         }
 
-        private static string RunSc(string args)
+        private static bool VerifyStatus(ServiceControllerStatus desired, out string error)
         {
-            ProcessStartInfo psi = new ProcessStartInfo("sc.exe", args)
+            ServiceControllerStatus actual;
+            if (!TryGetStatus(out actual, out error)) return false;
+            if (actual == desired) return true;
+            error = "Sunshine 服务未达到预期状态（当前：" + actual + "，预期：" + desired + "）。";
+            return false;
+        }
+
+        private static bool VerifyManualStart(out string error)
+        {
+            error = IsManualStart() ? null : "无法确认 Sunshine 服务的启动类型已改为手动。";
+            return error == null;
+        }
+
+        private static bool TryGetStatus(out ServiceControllerStatus status, out string error)
+        {
+            status = ServiceControllerStatus.Stopped;
+            error = null;
+            try
             {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using (Process p = Process.Start(psi))
+                using (ServiceController service = new ServiceController(ServiceName))
+                    status = service.Status;
+                return true;
+            }
+            catch (Exception ex)
             {
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(3000);
-                return output;
+                error = "无法查询 Sunshine 服务：" + ex.Message;
+                return false;
             }
         }
 
-        private static bool RunElevatedCmd(string args, out string error)
+        private static bool IsManualStart()
+        {
+            ProcessStartInfo info = new ProcessStartInfo("sc.exe", "qc " + ServiceName)
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true
+            };
+            try
+            {
+                using (Process process = Process.Start(info))
+                {
+                    StringBuilder output = new StringBuilder();
+                    process.OutputDataReceived += (sender, args) => { if (args.Data != null) output.AppendLine(args.Data); };
+                    process.BeginOutputReadLine();
+                    if (!process.WaitForExit(3000))
+                    {
+                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        return false;
+                    }
+                    process.WaitForExit();
+                    return process.ExitCode == 0
+                        && output.ToString().IndexOf("DEMAND_START", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool RunElevatedCmd(string command, out string error)
         {
             error = null;
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", args)
+                ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/d /c " + command)
                 {
                     Verb = "runas",
                     UseShellExecute = true,
                     WindowStyle = ProcessWindowStyle.Hidden
                 };
-                using (Process p = Process.Start(psi))
+                using (Process process = Process.Start(info))
                 {
-                    p.WaitForExit(20000);
-                    if (p.ExitCode != 0)
+                    if (!process.WaitForExit(20000))
                     {
-                        error = "操作返回状态码: " + p.ExitCode;
+                        error = "Sunshine 操作超时，服务状态尚未确认。";
                         return false;
                     }
-                    return true;
+                    if (process.ExitCode == 0) return true;
+                    error = "Sunshine 命令执行失败（退出码 " + process.ExitCode + "）：" + command;
+                    return false;
                 }
             }
             catch (Exception ex)
             {
-                error = ex.Message;
+                error = "无法执行 Sunshine 操作：" + ex.Message;
                 return false;
             }
         }

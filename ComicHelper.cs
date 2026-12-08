@@ -21,7 +21,8 @@ namespace KTLanDrop
 
         public static bool IsImageFile(string name)
         {
-            return ImageExts.Contains(Path.GetExtension(name ?? ""));
+            try { return ImageExts.Contains(Path.GetExtension(name ?? "")); }
+            catch (ArgumentException) { return false; }
         }
 
         public static bool IsComicArchive(string name)
@@ -79,7 +80,7 @@ namespace KTLanDrop
             {
                 foreach (string f in Directory.GetFiles(dirPath))
                 {
-                    if (IsImageFile(f)) return true;
+                    if (IsImageFile(f) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0) return true;
                 }
             }
             catch { }
@@ -94,19 +95,19 @@ namespace KTLanDrop
                 DirectoryInfo di = new DirectoryInfo(parentDir);
                 foreach (DirectoryInfo sub in di.GetDirectories())
                 {
-                    if ((sub.Attributes & FileAttributes.Hidden) != 0 || sub.Name.StartsWith(".")) continue;
+                    if ((sub.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) != 0 || sub.Name.StartsWith(".")) continue;
                     if (HasDirectImages(sub.FullName))
                     {
-                        string rel = sub.FullName.Substring(shareRoot.Length).TrimStart('\\').Replace('\\', '/');
+                        string rel = PathGuard.RelativePath(shareRoot, sub.FullName);
                         list.Add(new ChapterItem { Name = sub.Name, RelPath = rel, Type = "dir" });
                     }
                 }
                 foreach (FileInfo fi in di.GetFiles())
                 {
-                    if ((fi.Attributes & FileAttributes.Hidden) != 0 || fi.Name.StartsWith(".")) continue;
+                    if ((fi.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) != 0 || fi.Name.StartsWith(".")) continue;
                     if (IsComicArchive(fi.Name))
                     {
-                        string rel = fi.FullName.Substring(shareRoot.Length).TrimStart('\\').Replace('\\', '/');
+                        string rel = PathGuard.RelativePath(shareRoot, fi.FullName);
                         list.Add(new ChapterItem { Name = Path.GetFileNameWithoutExtension(fi.Name), RelPath = rel, Type = "zip" });
                     }
                 }
@@ -118,12 +119,11 @@ namespace KTLanDrop
 
         public static string GetComicInfoJson(string shareRoot, string relPath)
         {
-            string root = Path.GetFullPath(shareRoot).TrimEnd('\\');
-            string cleanRel = (relPath ?? "").Replace('/', '\\').TrimStart('\\');
-            string full = string.IsNullOrEmpty(cleanRel) ? root : Path.GetFullPath(Path.Combine(root, cleanRel));
-
-            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                return "{\"error\":\"Forbidden\"}";
+            string full;
+            bool missing;
+            if (!PathGuard.TryResolve(shareRoot, relPath, out full, out missing))
+                return missing ? "{\"error\":\"Not found\"}" : "{\"error\":\"Forbidden\"}";
+            string root = PathGuard.Normalize(shareRoot);
 
             bool isFile = File.Exists(full);
             bool isDir = Directory.Exists(full);
@@ -131,7 +131,7 @@ namespace KTLanDrop
                 return "{\"error\":\"Not found\"}";
 
             string seriesDir;
-            string activeRel = cleanRel.Replace('\\', '/');
+            string activeRel = PathGuard.RelativePath(root, full);
 
             if (isDir && !HasDirectImages(full))
             {
@@ -141,7 +141,8 @@ namespace KTLanDrop
                 {
                     seriesDir = full;
                     activeRel = childChapters[0].RelPath;
-                    full = Path.GetFullPath(Path.Combine(root, activeRel.Replace('/', '\\')));
+                    if (!PathGuard.TryResolve(root, activeRel, out full))
+                        return "{\"error\":\"Forbidden\"}";
                     isFile = File.Exists(full);
                     isDir = Directory.Exists(full);
                 }
@@ -153,7 +154,7 @@ namespace KTLanDrop
             else
             {
                 seriesDir = Path.GetDirectoryName(full) ?? root;
-                if (seriesDir.Length < root.Length) seriesDir = root;
+                if (!PathGuard.Contains(root, seriesDir)) seriesDir = root;
             }
 
             List<ChapterItem> chapters = ScanChaptersInDir(root, seriesDir);
@@ -191,14 +192,15 @@ namespace KTLanDrop
                 {
                     foreach (string f in Directory.GetFiles(full))
                     {
-                        if (IsImageFile(f)) pages.Add(Path.GetFileName(f));
+                        if (IsImageFile(f) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0)
+                            pages.Add(Path.GetFileName(f));
                     }
                     pages.Sort(NaturalCompare);
                 }
                 catch { }
             }
 
-            string seriesRel = seriesDir.Length <= root.Length ? "/" : seriesDir.Substring(root.Length + 1).Replace('\\', '/');
+            string seriesRel = seriesDir.Length == root.Length ? "/" : PathGuard.RelativePath(root, seriesDir);
             string currentName = isFile ? Path.GetFileNameWithoutExtension(full) : Path.GetFileName(full);
 
             StringBuilder sb = new StringBuilder();
@@ -226,69 +228,68 @@ namespace KTLanDrop
 
         public static void ServeComicPage(NetworkStream stream, string shareRoot, string relPath, string entry, bool headOnly)
         {
-            string root = Path.GetFullPath(shareRoot).TrimEnd('\\');
-            string cleanRel = (relPath ?? "").Replace('/', '\\').TrimStart('\\');
-            string full = string.IsNullOrEmpty(cleanRel) ? root : Path.GetFullPath(Path.Combine(root, cleanRel));
-
-            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(entry))
+            string full;
+            if (string.IsNullOrEmpty(entry) || !PathGuard.TryResolve(shareRoot, relPath, out full))
             {
-                Send404(stream);
+                Send404(stream, headOnly);
                 return;
             }
 
             if (File.Exists(full) && IsComicArchive(full))
             {
-                using (ZipArchive zip = ZipFile.OpenRead(full))
+                ZipArchive zip;
+                try { zip = ZipFile.OpenRead(full); }
+                catch (IOException) { Send404(stream, headOnly); return; }
+                catch (InvalidDataException) { Send404(stream, headOnly); return; }
+                catch (UnauthorizedAccessException) { Send404(stream, headOnly); return; }
+
+                using (zip)
                 {
-                    ZipArchiveEntry ze = zip.GetEntry(entry);
-                    if (ze == null) { Send404(stream); return; }
-                    string ctype = GetImageContentType(ze.Name);
-                    string hdr = string.Format("HTTP/1.1 200 OK\r\nContent-Type: {0}\r\nContent-Length: {1}\r\nCache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n", ctype, ze.Length);
-                    byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
-                    stream.Write(hdrBytes, 0, hdrBytes.Length);
-                    if (!headOnly)
+                    ZipArchiveEntry page;
+                    try { page = zip.GetEntry(entry); }
+                    catch (InvalidDataException) { Send404(stream, headOnly); return; }
+
+                    if (page == null || page.Length <= 0 || !IsImageFile(page.Name))
                     {
-                        using (Stream zs = ze.Open())
-                        {
-                            byte[] buf = new byte[65536];
-                            int r;
-                            while ((r = zs.Read(buf, 0, buf.Length)) > 0)
-                                stream.Write(buf, 0, r);
-                        }
+                        Send404(stream, headOnly);
+                        return;
                     }
-                    stream.Flush();
+
+                    Stream content;
+                    try { content = headOnly ? null : page.Open(); }
+                    catch (InvalidDataException) { Send404(stream, headOnly); return; }
+
+                    using (content)
+                        SendImage(stream, content, page.Name, page.Length);
                 }
+                return;
             }
-            else if (Directory.Exists(full))
+
+            string image;
+            if (!Directory.Exists(full) || entry.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                || !IsImageFile(entry) || !PathGuard.TryResolve(full, entry, out image) || !File.Exists(image))
             {
-                string safeFile = Path.GetFileName(entry);
-                string imgFull = Path.GetFullPath(Path.Combine(full, safeFile));
-                if (!imgFull.StartsWith(full, StringComparison.OrdinalIgnoreCase) || !File.Exists(imgFull))
-                {
-                    Send404(stream);
-                    return;
-                }
-                FileInfo fi = new FileInfo(imgFull);
-                string ctype = GetImageContentType(fi.Name);
-                string hdr = string.Format("HTTP/1.1 200 OK\r\nContent-Type: {0}\r\nContent-Length: {1}\r\nCache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n", ctype, fi.Length);
-                byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
-                stream.Write(hdrBytes, 0, hdrBytes.Length);
-                if (!headOnly)
-                {
-                    using (FileStream fs = File.OpenRead(imgFull))
-                    {
-                        byte[] buf = new byte[65536];
-                        int r;
-                        while ((r = fs.Read(buf, 0, buf.Length)) > 0)
-                            stream.Write(buf, 0, r);
-                    }
-                }
-                stream.Flush();
+                Send404(stream, headOnly);
+                return;
             }
-            else
-            {
-                Send404(stream);
-            }
+
+            FileStream file;
+            try { file = File.OpenRead(image); }
+            catch (IOException) { Send404(stream, headOnly); return; }
+            catch (UnauthorizedAccessException) { Send404(stream, headOnly); return; }
+
+            using (file)
+                SendImage(stream, headOnly ? null : file, image, file.Length);
+        }
+
+        private static void SendImage(NetworkStream stream, Stream content, string name, long length)
+        {
+            string header = string.Format("HTTP/1.1 200 OK\r\nContent-Type: {0}\r\nContent-Length: {1}\r\n"
+                + "X-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n\r\n",
+                GetImageContentType(name), length);
+            byte[] bytes = Encoding.ASCII.GetBytes(header);
+            stream.Write(bytes, 0, bytes.Length);
+            if (content != null) content.CopyTo(stream);
         }
 
         private static string GetImageContentType(string name)
@@ -304,11 +305,12 @@ namespace KTLanDrop
             }
         }
 
-        private static void Send404(NetworkStream stream)
+        private static void Send404(NetworkStream stream, bool headOnly)
         {
-            byte[] b = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
-            stream.Write(b, 0, b.Length);
-            stream.Flush();
+            byte[] bytes = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n"
+                + "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                + (headOnly ? "" : "Not Found"));
+            stream.Write(bytes, 0, bytes.Length);
         }
 
         private static string JsonEscape(string s)

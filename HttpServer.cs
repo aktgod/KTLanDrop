@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -16,12 +18,29 @@ namespace KTLanDrop
         public string Time { get; set; }
     }
 
+    public class QuickShareItem
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string FullPath { get; set; }
+        public long Size { get; set; }
+    }
+
     public class HttpServer : IDisposable
     {
+        private const int MaxConnections = 32;
+        private const int MaxHeaderBytes = 32 * 1024;
+        private const int HeaderTimeoutMs = 10000;
+        private const string JsonType = "application/json; charset=utf-8";
+        private const string TextType = "text/plain; charset=utf-8";
+
+        private readonly object _connectionLock = new object();
+        private readonly HashSet<TcpClient> _clients = new HashSet<TcpClient>();
         private TcpListener _listener;
-        private Thread _acceptThread;
         private volatile bool _running;
 
+        private readonly object _quickShareLock = new object();
+        private readonly List<QuickShareItem> _quickShares = new List<QuickShareItem>();
         private readonly object _msgLock = new object();
         private readonly List<ChatMessage> _messages = new List<ChatMessage>();
         private long _nextMsgId = 1;
@@ -29,6 +48,7 @@ namespace KTLanDrop
         public string ShareRoot { get; set; }
         public string ReceiveRoot { get; set; }
         public int Port { get; private set; }
+        public string SessionId { get; private set; }
         public bool IsRunning { get { return _running; } }
 
         public event Action<ChatMessage> OnMessageAdded;
@@ -36,25 +56,114 @@ namespace KTLanDrop
 
         public HttpServer(string shareRoot, string receiveRoot, int port)
         {
-            ShareRoot = Path.GetFullPath(shareRoot).TrimEnd('\\');
-            ReceiveRoot = Path.GetFullPath(receiveRoot).TrimEnd('\\');
+            ShareRoot = string.IsNullOrWhiteSpace(shareRoot) ? "" : PathGuard.Normalize(shareRoot);
+            ReceiveRoot = string.IsNullOrWhiteSpace(receiveRoot) ? "" : PathGuard.Normalize(receiveRoot);
             Port = port;
+            SessionId = Guid.NewGuid().ToString("N");
         }
 
         public void Start()
         {
-            if (_running) return;
-            _listener = new TcpListener(IPAddress.Any, Port);
-            _listener.Start();
-            _running = true;
-            _acceptThread = new Thread(AcceptLoop) { IsBackground = true };
-            _acceptThread.Start();
+            lock (_connectionLock)
+            {
+                if (_running) return;
+                TcpListener listener = new TcpListener(IPAddress.Any, Port);
+                listener.Start();
+                _listener = listener;
+                _running = true;
+                new Thread(() => AcceptLoop(listener)) { IsBackground = true }.Start();
+            }
         }
 
         public void Stop()
         {
-            _running = false;
-            try { if (_listener != null) _listener.Stop(); } catch { }
+            lock (_connectionLock)
+            {
+                _running = false;
+                if (_listener != null)
+                {
+                    _listener.Stop();
+                    _listener = null;
+                }
+                foreach (TcpClient client in _clients) client.Close();
+                _clients.Clear();
+            }
+        }
+
+        public QuickShareItem AddQuickShare(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return null;
+            string path;
+            long size;
+            try
+            {
+                path = PathGuard.Normalize(filePath);
+                if (!TryGetQuickFileSize(path, out size)) return null;
+            }
+            catch (ArgumentException) { return null; }
+            catch (IOException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+
+            lock (_quickShareLock)
+            {
+                QuickShareItem item = _quickShares.Find(
+                    x => x.FullPath.Equals(path, StringComparison.OrdinalIgnoreCase));
+                if (item == null)
+                {
+                    item = new QuickShareItem
+                    {
+                        Id = Guid.NewGuid().ToString("N"),
+                        Name = Path.GetFileName(path),
+                        FullPath = path
+                    };
+                    _quickShares.Add(item);
+                }
+                item.Size = size;
+                return CopyQuickShare(item);
+            }
+        }
+
+        public bool RemoveQuickShare(string id)
+        {
+            lock (_quickShareLock) { return _quickShares.RemoveAll(x => x.Id == id) != 0; }
+        }
+
+        public void ClearQuickShares()
+        {
+            lock (_quickShareLock) { _quickShares.Clear(); }
+        }
+
+        public List<QuickShareItem> GetQuickShares()
+        {
+            lock (_quickShareLock)
+            {
+                List<QuickShareItem> snapshot = new List<QuickShareItem>();
+                foreach (QuickShareItem item in _quickShares)
+                {
+                    long size;
+                    if (!TryGetQuickFileSize(item.FullPath, out size)) continue;
+                    item.Size = size;
+                    snapshot.Add(CopyQuickShare(item));
+                }
+                return snapshot;
+            }
+        }
+
+        private static QuickShareItem CopyQuickShare(QuickShareItem item)
+        {
+            return new QuickShareItem { Id = item.Id, Name = item.Name, FullPath = item.FullPath, Size = item.Size };
+        }
+
+        private static bool TryGetQuickFileSize(string path, out long size)
+        {
+            size = 0;
+            if (!File.Exists(path)) return false;
+            string safePath;
+            if (!PathGuard.TryResolve(Path.GetDirectoryName(path), Path.GetFileName(path), out safePath)) return false;
+            try { size = new FileInfo(safePath).Length; return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
         public ChatMessage AddMessage(string sender, string text)
@@ -83,309 +192,640 @@ namespace KTLanDrop
             lock (_msgLock) { _messages.Clear(); }
         }
 
-        private void AcceptLoop()
+        private void AcceptLoop(TcpListener listener)
         {
-            while (_running)
+            while (true)
             {
+                TcpClient client;
+                try { client = listener.AcceptTcpClient(); }
+                catch (SocketException) { return; }
+                catch (InvalidOperationException) { return; }
+
+                lock (_connectionLock)
+                {
+                    if (_listener != listener)
+                    {
+                        client.Close();
+                        return;
+                    }
+                    if (_clients.Count < MaxConnections)
+                    {
+                        _clients.Add(client);
+                        if (ThreadPool.QueueUserWorkItem(_ => HandleClient(client))) continue;
+                        _clients.Remove(client);
+                    }
+                }
+
                 try
                 {
-                    TcpClient client = _listener.AcceptTcpClient();
-                    ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+                    client.SendTimeout = 250;
+                    SendText(client.GetStream(), 503, "Service Unavailable", TextType, "Too many connections");
                 }
-                catch
-                {
-                    if (!_running) break;
-                }
+                catch (IOException) { }
+                catch (SocketException) { }
+                catch (InvalidOperationException) { }
+                finally { client.Close(); }
             }
+        }
+
+        private sealed class Request
+        {
+            public string Method;
+            public string Target;
+            public long ContentLength = -1;
+            public string Range;
+            public bool HasIfRange;
+            public byte[] Buffer;
+            public int BodyStart;
+            public int BufferedLength;
         }
 
         private void HandleClient(TcpClient client)
         {
             try
             {
-                client.ReceiveTimeout = 30000;
                 client.SendTimeout = 60000;
                 using (NetworkStream stream = client.GetStream())
                 {
-                    string headerBlock = ReadHeaderBlock(stream);
-                    if (string.IsNullOrEmpty(headerBlock)) return;
-
-                    string[] lines = headerBlock.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                    string[] reqParts = lines[0].Split(' ');
-                    if (reqParts.Length < 2) { SendText(stream, 400, "Bad Request", "text/plain", "Bad Request"); return; }
-
-                    string method = reqParts[0].ToUpperInvariant();
-                    string rawUrl = reqParts[1];
-                    long contentLength = 0;
-                    for (int i = 1; i < lines.Length; i++)
+                    Request request;
+                    try { request = ReadRequest(stream); }
+                    catch (InvalidDataException)
                     {
-                        int idx = lines[i].IndexOf(':');
-                        if (idx > 0)
-                        {
-                            string k = lines[i].Substring(0, idx).Trim();
-                            string v = lines[i].Substring(idx + 1).Trim();
-                            if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-                                long.TryParse(v, out contentLength);
-                        }
+                        SendJsonError(stream, 400, "Bad Request", "Invalid request headers");
+                        return;
                     }
-
-                    int qIdx = rawUrl.IndexOf('?');
-                    string path = qIdx >= 0 ? rawUrl.Substring(0, qIdx) : rawUrl;
-                    string query = qIdx >= 0 ? rawUrl.Substring(qIdx + 1) : "";
-
-                    if (method == "GET" && path == "/")
-                    {
-                        SendText(stream, 200, "OK", "text/html; charset=utf-8", WebUiHtml);
-                    }
-                    else if (method == "GET" && path == "/api/files")
-                    {
-                        HandleListFiles(stream, GetQueryParam(query, "dir"));
-                    }
-                    else if (method == "GET" && path == "/api/comic/info")
-                    {
-                        SendText(stream, 200, "OK", "application/json; charset=utf-8", ComicHelper.GetComicInfoJson(ShareRoot, GetQueryParam(query, "path")));
-                    }
-                    else if ((method == "GET" || method == "HEAD") && path == "/api/comic/page")
-                    {
-                        ComicHelper.ServeComicPage(stream, ShareRoot, GetQueryParam(query, "path"), GetQueryParam(query, "entry"), method == "HEAD");
-                    }
-                    else if ((method == "GET" || method == "HEAD") && path == "/api/download")
-                    {
-                        HandleDownload(stream, GetQueryParam(query, "path"), GetQueryParam(query, "dl") == "1", method == "HEAD");
-                    }
-                    else if (method == "POST" && path == "/api/upload")
-                    {
-                        HandleUpload(stream, GetQueryParam(query, "name"), contentLength);
-                    }
-                    else if (method == "GET" && path == "/api/messages")
-                    {
-                        long since = 0;
-                        long.TryParse(GetQueryParam(query, "since"), out since);
-                        HandleGetMessages(stream, since);
-                    }
-                    else if (method == "POST" && path == "/api/messages")
-                    {
-                        HandlePostMessage(stream, contentLength);
-                    }
-                    else
-                    {
-                        SendText(stream, 404, "Not Found", "text/plain; charset=utf-8", "Not Found");
-                    }
+                    if (request == null) return;
+                    stream.ReadTimeout = 30000;
+                    Dispatch(client, stream, request);
                 }
             }
-            catch { }
+            catch (IOException) { }
+            catch (SocketException) { }
+            catch (InvalidDataException) { }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
             finally
             {
-                try { client.Close(); } catch { }
+                client.Close();
+                lock (_connectionLock) { _clients.Remove(client); }
             }
         }
 
-        private string ReadHeaderBlock(NetworkStream stream)
+        private static Request ReadRequest(NetworkStream stream)
         {
-            MemoryStream ms = new MemoryStream();
-            int state = 0;
-            while (ms.Length < 32768)
+            byte[] buffer = new byte[MaxHeaderBytes];
+            Stopwatch elapsed = Stopwatch.StartNew();
+            int count = 0;
+            while (count < buffer.Length)
             {
-                int b = stream.ReadByte();
-                if (b == -1) return null;
-                ms.WriteByte((byte)b);
-                if (state == 0 && b == '\r') state = 1;
-                else if (state == 1 && b == '\n') state = 2;
-                else if (state == 2 && b == '\r') state = 3;
-                else if (state == 3 && b == '\n') break;
-                else state = (b == '\r') ? 1 : 0;
+                int remaining = HeaderTimeoutMs - (int)elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) return null;
+                stream.ReadTimeout = remaining;
+
+                int read = stream.Read(buffer, count, Math.Min(4096, buffer.Length - count));
+                if (read == 0) return null;
+
+                int previousCount = count;
+                count += read;
+                for (int i = Math.Max(previousCount - 3, 0); i + 3 < count; i++)
+                {
+                    if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
+                        return ParseRequest(buffer, i, count);
+                }
             }
-            return Encoding.UTF8.GetString(ms.ToArray());
+            throw new InvalidDataException("Request headers are too large.");
+        }
+
+        private static Request ParseRequest(byte[] buffer, int headerLength, int count)
+        {
+            string[] lines = Encoding.UTF8.GetString(buffer, 0, headerLength)
+                .Split(new[] { "\r\n" }, StringSplitOptions.None);
+            string[] parts = lines[0].Split(' ');
+            if (parts.Length != 3 || parts[0].Length == 0 || !parts[1].StartsWith("/", StringComparison.Ordinal)
+                || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0"))
+                throw new InvalidDataException("Invalid request line.");
+
+            Request request = new Request
+            {
+                Method = parts[0].ToUpperInvariant(), Target = parts[1],
+                Buffer = buffer, BodyStart = headerLength + 4, BufferedLength = count
+            };
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int separator = lines[i].IndexOf(':');
+                if (separator <= 0) throw new InvalidDataException("Invalid header field.");
+                string name = lines[i].Substring(0, separator).Trim();
+                string value = lines[i].Substring(separator + 1).Trim();
+
+                if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unsupported transfer encoding.");
+
+                if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (request.ContentLength >= 0 || !TryParseNumber(value, out request.ContentLength))
+                        throw new InvalidDataException("Invalid content length.");
+                }
+                else if (name.Equals("Range", StringComparison.OrdinalIgnoreCase))
+                    request.Range = request.Range == null ? value : request.Range + "," + value;
+                else if (name.Equals("If-Range", StringComparison.OrdinalIgnoreCase))
+                    request.HasIfRange = true;
+            }
+            return request;
+        }
+
+        private void Dispatch(TcpClient client, NetworkStream stream, Request request)
+        {
+            int separator = request.Target.IndexOf('?');
+            string path = separator >= 0 ? request.Target.Substring(0, separator) : request.Target;
+            string query = separator >= 0 ? request.Target.Substring(separator + 1) : "";
+            bool get = request.Method == "GET";
+            bool head = request.Method == "HEAD";
+            bool post = request.Method == "POST";
+            // No representation validators are advertised. Fall back to the full file on If-Range.
+            string range = request.HasIfRange ? null : request.Range;
+
+            if (get && path == "/")
+                SendText(stream, 200, "OK", "text/html; charset=utf-8", WebUi.Html);
+            else if (get && path == "/api/files")
+                HandleListFiles(stream, GetQueryParam(query, "dir"));
+            else if (get && path == "/api/quick-shares")
+                SendQuickShares(stream);
+            else if ((get || head) && path == "/api/quick-download")
+                HandleQuickDownload(stream, GetQueryParam(query, "id"), GetQueryParam(query, "dl") == "1", head, range);
+            else if ((get || head) && path == "/api/download")
+                HandleDownload(stream, GetQueryParam(query, "path"), GetQueryParam(query, "dl") == "1", head, range);
+            else if (post && path == "/api/upload")
+                HandleUpload(client, stream, request, GetQueryParam(query, "name"));
+            else if (get && path == "/api/messages")
+                HandleGetMessages(stream, GetQueryParam(query, "since"), GetQueryParam(query, "session"));
+            else if (post && path == "/api/messages")
+                HandlePostMessage(stream, request);
+            else if (get && path == "/api/comic/info")
+                SendText(stream, 200, "OK", JsonType, ComicHelper.GetComicInfoJson(ShareRoot, GetQueryParam(query, "path")));
+            else if ((get || head) && path == "/api/comic/page")
+                ComicHelper.ServeComicPage(stream, ShareRoot, GetQueryParam(query, "path"), GetQueryParam(query, "entry"), head);
+            else if (get && path == "/api/comic/progress")
+                HandleGetProgress(stream, GetQueryParam(query, "series"));
+            else if (post && path == "/api/comic/progress")
+                HandleSaveProgress(stream, request);
+            else
+                SendNotFound(stream, head);
         }
 
         private void HandleListFiles(NetworkStream stream, string relDir)
         {
-            string root = Path.GetFullPath(ShareRoot).TrimEnd('\\');
-            string cleanRel = (relDir ?? "").Replace('/', '\\').TrimStart('\\');
-            string target = string.IsNullOrEmpty(cleanRel) ? root : Path.GetFullPath(Path.Combine(root, cleanRel));
-
-            if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(target))
+            string shareRoot = ShareRoot;
+            if (string.IsNullOrWhiteSpace(shareRoot) && string.IsNullOrEmpty(relDir))
             {
-                SendText(stream, 403, "Forbidden", "application/json; charset=utf-8", "{\"error\":\"Invalid path\"}");
+                SendText(stream, 200, "OK", JsonType, "{\"dir\":\"\",\"items\":[]}");
                 return;
             }
 
-            string displayDir = target.Length <= root.Length ? "" : target.Substring(root.Length + 1).Replace('\\', '/');
-            StringBuilder sb = new StringBuilder();
-            sb.Append("{\"dir\":\"").Append(JsonEscape(displayDir)).Append("\",\"items\":[");
-            bool first = true;
+            string target;
+            if (!PathGuard.TryResolve(shareRoot, relDir, out target) || !Directory.Exists(target))
+            {
+                SendJsonError(stream, 403, "Forbidden", "Invalid path");
+                return;
+            }
 
+            string displayDir = PathGuard.RelativePath(PathGuard.Normalize(shareRoot), target);
+            StringBuilder items = new StringBuilder();
+            string prefix = displayDir.Length == 0 ? "" : displayDir + "/";
             try
             {
-                DirectoryInfo di = new DirectoryInfo(target);
-                foreach (var d in di.GetDirectories())
+                DirectoryInfo directory = new DirectoryInfo(target);
+                foreach (DirectoryInfo child in directory.GetDirectories())
                 {
-                    if ((d.Attributes & FileAttributes.Hidden) != 0 || d.Name.StartsWith(".")) continue;
-                    if (!first) sb.Append(",");
-                    first = false;
-                    string itemRel = string.IsNullOrEmpty(displayDir) ? d.Name : (displayDir + "/" + d.Name);
-                    sb.Append("{\"name\":\"").Append(JsonEscape(d.Name))
-                      .Append("\",\"path\":\"").Append(JsonEscape(itemRel))
-                      .Append("\",\"isDir\":true,\"size\":0}");
+                    if (IsVisible(child)) AppendFileItem(items, child.Name, prefix, true, 0);
                 }
-                foreach (var f in di.GetFiles())
+                foreach (FileInfo file in directory.GetFiles())
                 {
-                    if ((f.Attributes & FileAttributes.Hidden) != 0 || f.Name.StartsWith(".")) continue;
-                    if (!first) sb.Append(",");
-                    first = false;
-                    string itemRel = string.IsNullOrEmpty(displayDir) ? f.Name : (displayDir + "/" + f.Name);
-                    sb.Append("{\"name\":\"").Append(JsonEscape(f.Name))
-                      .Append("\",\"path\":\"").Append(JsonEscape(itemRel))
-                      .Append("\",\"isDir\":false,\"size\":").Append(f.Length).Append("}");
+                    if (IsVisible(file)) AppendFileItem(items, file.Name, prefix, false, file.Length);
                 }
             }
-            catch { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
 
-            sb.Append("]}");
-            SendText(stream, 200, "OK", "application/json; charset=utf-8", sb.ToString());
+            SendText(stream, 200, "OK", JsonType,
+                "{\"dir\":\"" + JsonEscape(displayDir) + "\",\"items\":[" + items + "]}");
         }
 
-        private void HandleDownload(NetworkStream stream, string relPath, bool forceDl, bool headOnly)
+        private static bool IsVisible(FileSystemInfo item)
         {
-            string root = Path.GetFullPath(ShareRoot).TrimEnd('\\');
-            string cleanRel = (relPath ?? "").Replace('/', '\\').TrimStart('\\');
-            if (string.IsNullOrEmpty(cleanRel)) { SendText(stream, 404, "Not Found", "text/plain", "Not Found"); return; }
+            return (item.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0
+                && !item.Name.StartsWith(".", StringComparison.Ordinal);
+        }
 
-            string full = Path.GetFullPath(Path.Combine(root, cleanRel));
-            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+        private static void AppendFileItem(StringBuilder items, string name, string prefix, bool isDirectory, long size)
+        {
+            if (items.Length > 0) items.Append(',');
+            items.Append("{\"name\":\"").Append(JsonEscape(name))
+                .Append("\",\"path\":\"").Append(JsonEscape(prefix + name))
+                .Append("\",\"isDir\":").Append(isDirectory ? "true" : "false")
+                .Append(",\"size\":").Append(size).Append('}');
+        }
+
+        private void SendQuickShares(NetworkStream stream)
+        {
+            StringBuilder items = new StringBuilder();
+            foreach (QuickShareItem item in GetQuickShares())
             {
-                SendText(stream, 404, "Not Found", "text/plain", "Not Found");
+                if (items.Length > 0) items.Append(',');
+                items.Append("{\"id\":\"").Append(item.Id)
+                    .Append("\",\"name\":\"").Append(JsonEscape(item.Name))
+                    .Append("\",\"size\":").Append(item.Size).Append('}');
+            }
+            SendText(stream, 200, "OK", JsonType, "{\"items\":[" + items + "]}");
+        }
+
+        private void HandleQuickDownload(NetworkStream stream, string id, bool forceDownload, bool headOnly, string range)
+        {
+            QuickShareItem item;
+            lock (_quickShareLock) { item = _quickShares.Find(x => x.Id == id); }
+
+            string fullPath;
+            if (item == null || !PathGuard.TryResolve(Path.GetDirectoryName(item.FullPath), item.Name, out fullPath))
+            {
+                SendNotFound(stream, headOnly);
                 return;
             }
 
-            FileInfo fi = new FileInfo(full);
-            string ctype = GetContentType(fi.Extension);
-            string disp = forceDl ? ("Content-Disposition: attachment; filename*=UTF-8''" + Uri.EscapeDataString(fi.Name) + "\r\n") : "";
-            string hdr = string.Format("HTTP/1.1 200 OK\r\nContent-Type: {0}\r\n{1}Content-Length: {2}\r\nConnection: close\r\n\r\n", ctype, disp, fi.Length);
-            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
-            stream.Write(hdrBytes, 0, hdrBytes.Length);
+            SendFile(stream, fullPath, forceDownload, headOnly, range);
+        }
 
-            if (!headOnly)
+        private void HandleDownload(NetworkStream stream, string relativePath, bool forceDownload, bool headOnly, string range)
+        {
+            string file;
+            if (string.IsNullOrEmpty(relativePath) || !PathGuard.TryResolve(ShareRoot, relativePath, out file))
             {
-                using (FileStream fs = File.OpenRead(full))
+                SendNotFound(stream, headOnly);
+                return;
+            }
+
+            SendFile(stream, file, forceDownload, headOnly, range);
+        }
+
+        private static void SendFile(NetworkStream stream, string fullPath, bool forceDownload, bool headOnly, string range)
+        {
+            FileStream file;
+            try { file = File.OpenRead(fullPath); }
+            catch (IOException) { SendNotFound(stream, headOnly); return; }
+            catch (UnauthorizedAccessException) { SendNotFound(stream, headOnly); return; }
+
+            using (file)
+            {
+                long length = file.Length;
+                long start = 0;
+                long end = length - 1;
+                string extraHeaders = "Accept-Ranges: bytes\r\n";
+                bool partial = range != null;
+                if (partial && !TryParseRange(range, length, out start, out end))
                 {
-                    byte[] buf = new byte[65536];
-                    int r;
-                    while ((r = fs.Read(buf, 0, buf.Length)) > 0)
+                    WriteHeaders(stream, 416, "Range Not Satisfiable", TextType, 0,
+                        extraHeaders + "Content-Range: bytes */" + length.ToString(CultureInfo.InvariantCulture) + "\r\n");
+                    return;
+                }
+
+                string extension = Path.GetExtension(fullPath).ToLowerInvariant();
+                if (forceDownload || extension == ".html" || extension == ".htm" || extension == ".svg")
+                    extraHeaders += "Content-Disposition: attachment; filename*=UTF-8''"
+                        + Uri.EscapeDataString(Path.GetFileName(fullPath)) + "\r\n";
+                if (partial)
+                    extraHeaders += string.Format(CultureInfo.InvariantCulture,
+                        "Content-Range: bytes {0}-{1}/{2}\r\n", start, end, length);
+
+                long remaining = end - start + 1;
+                WriteHeaders(stream, partial ? 206 : 200, partial ? "Partial Content" : "OK",
+                    GetContentType(extension), remaining, extraHeaders);
+                if (headOnly || remaining == 0) return;
+
+                file.Position = start;
+                byte[] buffer = new byte[65536];
+                while (remaining > 0)
+                {
+                    int read = file.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                    if (read == 0) break;
+                    stream.Write(buffer, 0, read);
+                    remaining -= read;
+                }
+            }
+        }
+
+        private static bool TryParseRange(string value, long length, out long start, out long end)
+        {
+            start = 0;
+            end = length - 1;
+            if (length == 0 || !value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return false;
+
+            string bounds = value.Substring(6);
+            int dash = bounds.IndexOf('-');
+            if (dash < 0 || bounds.IndexOf(',') >= 0) return false;
+
+            string upper = bounds.Substring(dash + 1);
+            if (dash == 0)
+            {
+                long suffix;
+                if (!TryParseNumber(upper, out suffix) || suffix == 0) return false;
+                start = length - Math.Min(length, suffix);
+                return true;
+            }
+
+            if (!TryParseNumber(bounds.Substring(0, dash), out start) || start >= length) return false;
+            if (upper.Length == 0) return true;
+            if (!TryParseNumber(upper, out end) || end < start) return false;
+            end = Math.Min(end, length - 1);
+            return true;
+        }
+
+        private void HandleUpload(TcpClient client, NetworkStream stream, Request request, string fileName)
+        {
+            if (request.ContentLength < 0 || request.ContentLength > 2L * 1024 * 1024 * 1024)
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid size");
+                return;
+            }
+
+            string safeName = string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName;
+            if (!PathGuard.IsOrdinaryComponent(safeName))
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid file name");
+                return;
+            }
+
+            string receiveRoot = ReceiveRoot;
+            if (string.IsNullOrWhiteSpace(receiveRoot))
+            {
+                SendJsonError(stream, 403, "Forbidden", "Receive folder is not configured");
+                return;
+            }
+
+            string destination;
+            try
+            {
+                receiveRoot = PathGuard.Normalize(receiveRoot);
+                Directory.CreateDirectory(receiveRoot);
+                string folder;
+                if (!PathGuard.TryResolve(receiveRoot, "", out folder))
+                {
+                    SendJsonError(stream, 403, "Forbidden", "Invalid receive folder");
+                    return;
+                }
+
+                destination = ReceiveFile(client, stream, request, folder, safeName);
+            }
+            catch (EndOfStreamException)
+            {
+                SendJsonError(stream, 400, "Bad Request", "Incomplete upload");
+                return;
+            }
+            catch (PathTooLongException)
+            {
+                SendJsonError(stream, 400, "Bad Request", "File name is too long");
+                return;
+            }
+            catch (ArgumentException)
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid receive path");
+                return;
+            }
+            catch (NotSupportedException)
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid receive path");
+                return;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                SendJsonError(stream, 500, "Internal Server Error", "Cannot write to the receive folder");
+                return;
+            }
+            catch (IOException)
+            {
+                SendJsonError(stream, 500, "Internal Server Error", "Could not save upload");
+                return;
+            }
+
+            if (destination == null) return;
+            var handler = OnFileReceived;
+            if (handler != null)
+            {
+                try { handler(destination); } catch (InvalidOperationException) { }
+            }
+            SendText(stream, 200, "OK", JsonType,
+                "{\"ok\":true,\"saved\":\"" + JsonEscape(Path.GetFileName(destination)) + "\"}");
+        }
+
+        private string ReceiveFile(TcpClient client, NetworkStream stream, Request request, string folder, string name)
+        {
+            string temporary = Path.Combine(folder, "." + Guid.NewGuid().ToString("N") + ".part");
+            FileStream output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (output)
+                {
+                    if (!ReadBody(stream, request, output)) throw new EndOfStreamException();
+                }
+
+                string stem = Path.GetFileNameWithoutExtension(name);
+                string extension = Path.GetExtension(name);
+                for (int i = 0; ; i++)
+                {
+                    string candidate = i == 0 ? name : stem + " (" + i.ToString(CultureInfo.InvariantCulture) + ")" + extension;
+                    string destination = Path.Combine(folder, candidate);
+
+                    // Serialize the final move with Stop, never the network transfer.
+                    lock (_connectionLock)
                     {
-                        stream.Write(buf, 0, r);
+                        if (!_clients.Contains(client)) return null;
+                        try
+                        {
+                            File.Move(temporary, destination);
+                            return destination;
+                        }
+                        catch (IOException ex)
+                        {
+                            int win32Error = ex.HResult & 0xffff;
+                            if (win32Error != 80 && win32Error != 183
+                                && !File.Exists(destination) && !Directory.Exists(destination)) throw;
+                        }
                     }
                 }
             }
-            stream.Flush();
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
-        private void HandleUpload(NetworkStream stream, string fileName, long contentLength)
+        private static bool ReadBody(NetworkStream stream, Request request, Stream output)
         {
-            if (contentLength <= 0 || contentLength > 2L * 1024 * 1024 * 1024)
+            int available = (int)Math.Min(request.ContentLength, request.BufferedLength - request.BodyStart);
+            output.Write(request.Buffer, request.BodyStart, available);
+            long remaining = request.ContentLength - available;
+            if (remaining == 0) return true;
+
+            byte[] buffer = new byte[65536];
+            while (remaining > 0)
             {
-                SendText(stream, 400, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"Invalid size\"}");
-                return;
+                int read;
+                try { read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining)); }
+                catch (IOException) { return false; }
+                if (read == 0) return false;
+                output.Write(buffer, 0, read);
+                remaining -= read;
             }
-
-            string safeName = Path.GetFileName((fileName ?? "upload.bin").Replace('/', '_').Replace('\\', '_'));
-            if (string.IsNullOrWhiteSpace(safeName)) safeName = "upload_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".bin";
-
-            Directory.CreateDirectory(ReceiveRoot);
-            string destPath = Path.Combine(ReceiveRoot, safeName);
-            if (File.Exists(destPath))
-            {
-                string nameOnly = Path.GetFileNameWithoutExtension(safeName);
-                string ext = Path.GetExtension(safeName);
-                destPath = Path.Combine(ReceiveRoot, nameOnly + "_" + DateTime.Now.ToString("HHmmss") + ext);
-            }
-
-            using (FileStream fs = File.Create(destPath))
-            {
-                byte[] buf = new byte[65536];
-                long remaining = contentLength;
-                while (remaining > 0)
-                {
-                    int toRead = (int)Math.Min(buf.Length, remaining);
-                    int r = stream.Read(buf, 0, toRead);
-                    if (r <= 0) break;
-                    fs.Write(buf, 0, r);
-                    remaining -= r;
-                }
-            }
-
-            var handler = OnFileReceived;
-            if (handler != null) handler(destPath);
-            SendText(stream, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"saved\":\"" + JsonEscape(Path.GetFileName(destPath)) + "\"}");
+            return true;
         }
 
-        private void HandleGetMessages(NetworkStream stream, long since)
+        private static string ReadTextBody(NetworkStream stream, Request request, int maxLength)
         {
-            StringBuilder sb = new StringBuilder();
-            sb.Append("{\"messages\":[");
+            if (request.ContentLength <= 0 || request.ContentLength > maxLength) return null;
+            using (MemoryStream body = new MemoryStream((int)request.ContentLength))
+            {
+                if (!ReadBody(stream, request, body)) return null;
+                return Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length);
+            }
+        }
+
+        private void HandleGetMessages(NetworkStream stream, string sinceParam, string session)
+        {
+            long since;
+            TryParseNumber(sinceParam, out since);
+            StringBuilder json = new StringBuilder();
             lock (_msgLock)
             {
+                long maxId = _messages.Count == 0 ? 0 : _messages[_messages.Count - 1].Id;
+                bool reset = (!string.IsNullOrEmpty(session) && session != SessionId) || since > maxId;
+                json.Append("{\"session\":\"").Append(SessionId).Append("\",\"reset\":")
+                    .Append(reset ? "true" : "false").Append(",\"messages\":[");
                 bool first = true;
-                foreach (var m in _messages)
+                foreach (ChatMessage msg in _messages)
                 {
-                    if (m.Id <= since) continue;
-                    if (!first) sb.Append(",");
+                    if (!reset && msg.Id <= since) continue;
+                    if (!first) json.Append(',');
                     first = false;
-                    sb.Append("{\"id\":").Append(m.Id)
-                      .Append(",\"sender\":\"").Append(JsonEscape(m.Sender))
-                      .Append("\",\"text\":\"").Append(JsonEscape(m.Text))
-                      .Append("\",\"time\":\"").Append(JsonEscape(m.Time)).Append("\"}");
+                    json.Append("{\"id\":").Append(msg.Id)
+                        .Append(",\"sender\":\"").Append(JsonEscape(msg.Sender))
+                        .Append("\",\"text\":\"").Append(JsonEscape(msg.Text))
+                        .Append("\",\"time\":\"").Append(JsonEscape(msg.Time)).Append("\"}");
                 }
             }
-            sb.Append("]}");
-            SendText(stream, 200, "OK", "application/json; charset=utf-8", sb.ToString());
+            json.Append("]}");
+            SendText(stream, 200, "OK", JsonType, json.ToString());
         }
 
-        private void HandlePostMessage(NetworkStream stream, long contentLength)
+        private void HandlePostMessage(NetworkStream stream, Request request)
         {
-            if (contentLength <= 0 || contentLength > 1024 * 1024)
+            string body = ReadTextBody(stream, request, 1024 * 1024);
+            if (body == null)
             {
-                SendText(stream, 400, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"Empty\"}");
+                SendJsonError(stream, 400, "Bad Request", "Invalid message body");
                 return;
             }
-            byte[] buf = new byte[contentLength];
-            int total = 0;
-            while (total < contentLength)
+
+            ChatMessage message = AddMessage("iPad", body);
+            SendText(stream, 200, "OK", JsonType,
+                "{\"ok\":true,\"id\":" + (message == null ? 0 : message.Id) + ",\"session\":\"" + SessionId + "\"}");
+        }
+
+        private void HandleGetProgress(NetworkStream stream, string series)
+        {
+            if (string.IsNullOrEmpty(series))
             {
-                int r = stream.Read(buf, total, (int)contentLength - total);
-                if (r <= 0) break;
-                total += r;
+                SendJsonError(stream, 400, "Bad Request", "Missing comic series");
+                return;
             }
-            string text = Encoding.UTF8.GetString(buf, 0, total);
-            ChatMessage msg = AddMessage("iPad", text);
-            SendText(stream, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"id\":" + (msg != null ? msg.Id : 0) + "}");
+
+            string chapter;
+            int page;
+            bool found;
+            try { found = ComicProgressStore.GetProgress(ProgressKey(series), out chapter, out page); }
+            catch (Exception ex)
+            {
+                if (!IsProgressError(ex)) throw;
+                SendJsonError(stream, 500, "Internal Server Error", "Could not read comic progress");
+                return;
+            }
+
+            SendText(stream, 200, "OK", JsonType, "{\"series\":\"" + JsonEscape(series)
+                + "\",\"found\":" + (found ? "true" : "false") + ",\"path\":\"" + JsonEscape(chapter)
+                + "\",\"page\":" + page.ToString(CultureInfo.InvariantCulture) + "}");
+        }
+
+        private void HandleSaveProgress(NetworkStream stream, Request request)
+        {
+            string body = ReadTextBody(stream, request, 32768);
+            string series = GetQueryParam(body, "series");
+            string chapter = GetQueryParam(body, "path");
+            int page;
+            if (string.IsNullOrEmpty(series) || chapter == null
+                || !int.TryParse(GetQueryParam(body, "page"), NumberStyles.None, CultureInfo.InvariantCulture, out page))
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid comic progress");
+                return;
+            }
+
+            try { ComicProgressStore.SaveProgress(ProgressKey(series), chapter, page); }
+            catch (Exception ex)
+            {
+                if (!IsProgressError(ex)) throw;
+                SendJsonError(stream, 500, "Internal Server Error", "Could not save comic progress");
+                return;
+            }
+
+            SendText(stream, 200, "OK", JsonType, "{\"ok\":true}");
+        }
+
+        private string ProgressKey(string series)
+        {
+            // Different libraries can contain the same relative series name.
+            string root = ShareRoot;
+            return (string.IsNullOrWhiteSpace(root) ? "" : PathGuard.Normalize(root)) + "|" + series;
+        }
+
+        private static bool IsProgressError(Exception ex)
+        {
+            return ex is IOException || ex is UnauthorizedAccessException
+                || ex is ArgumentException || ex is InvalidOperationException;
         }
 
         private static string GetQueryParam(string query, string key)
         {
-            if (string.IsNullOrEmpty(query)) return "";
+            if (string.IsNullOrEmpty(query)) return null;
             foreach (string pair in query.Split('&'))
             {
-                int eq = pair.IndexOf('=');
-                if (eq > 0 && pair.Substring(0, eq).Equals(key, StringComparison.OrdinalIgnoreCase))
-                    return Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                int separator = pair.IndexOf('=');
+                if (separator > 0 && pair.Substring(0, separator).Equals(key, StringComparison.OrdinalIgnoreCase))
+                    return Uri.UnescapeDataString(pair.Substring(separator + 1).Replace('+', ' '));
             }
-            return "";
+            return null;
         }
 
-        private static string GetContentType(string ext)
+        private static bool TryParseNumber(string value, out long number)
         {
-            switch (ext.ToLowerInvariant())
+            return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number);
+        }
+
+        private static string GetContentType(string extension)
+        {
+            switch (extension)
             {
                 case ".pdf": return "application/pdf";
-                case ".html": case ".htm": return "text/html; charset=utf-8";
                 case ".txt": return "text/plain; charset=utf-8";
                 case ".md": return "text/markdown; charset=utf-8";
                 case ".png": return "image/png";
                 case ".jpg": case ".jpeg": return "image/jpeg";
                 case ".gif": return "image/gif";
                 case ".webp": return "image/webp";
+                case ".bmp": return "image/bmp";
                 case ".zip": return "application/zip";
+                case ".mp4": return "video/mp4";
+                case ".m4v": return "video/x-m4v";
+                case ".mov": return "video/quicktime";
+                case ".webm": return "video/webm";
+                case ".mp3": return "audio/mpeg";
+                case ".m4a": return "audio/mp4";
                 default: return "application/octet-stream";
             }
         }
@@ -412,14 +852,34 @@ namespace KTLanDrop
             return sb.ToString();
         }
 
+        private static void SendJsonError(NetworkStream stream, int code, string status, string error)
+        {
+            SendText(stream, code, status, JsonType, "{\"ok\":false,\"error\":\"" + JsonEscape(error) + "\"}");
+        }
+
+        private static void SendNotFound(NetworkStream stream, bool headOnly)
+        {
+            const string body = "Not Found";
+            if (headOnly) WriteHeaders(stream, 404, "Not Found", TextType, body.Length, "");
+            else SendText(stream, 404, "Not Found", TextType, body);
+        }
+
         private static void SendText(NetworkStream stream, int code, string status, string ctype, string body)
         {
-            byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
-            string hdr = string.Format("HTTP/1.1 {0} {1}\r\nContent-Type: {2}\r\nContent-Length: {3}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", code, status, ctype, bodyBytes.Length);
-            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
-            stream.Write(hdrBytes, 0, hdrBytes.Length);
-            stream.Write(bodyBytes, 0, bodyBytes.Length);
-            stream.Flush();
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            WriteHeaders(stream, code, status, ctype, bytes.Length, "");
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        private static void WriteHeaders(NetworkStream stream, int code, string status, string contentType,
+            long contentLength, string extraHeaders)
+        {
+            string header = string.Format(CultureInfo.InvariantCulture,
+                "HTTP/1.1 {0} {1}\r\nContent-Type: {2}\r\nContent-Length: {3}\r\n{4}"
+                + "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                code, status, contentType, contentLength, extraHeaders);
+            byte[] bytes = Encoding.ASCII.GetBytes(header);
+            stream.Write(bytes, 0, bytes.Length);
         }
 
         public void Dispose()
@@ -427,338 +887,5 @@ namespace KTLanDrop
             Stop();
         }
 
-        private const string WebUiHtml = @"<!DOCTYPE html>
-<html lang=""zh-CN"">
-<head>
-<meta charset=""utf-8"">
-<meta name=""viewport"" content=""width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"">
-<meta name=""apple-mobile-web-app-capable"" content=""yes"">
-<meta name=""apple-mobile-web-app-status-bar-style"" content=""black-translucent"">
-<title>KTLanDrop · 电脑 ↔ iPad 互传</title>
-<style>
-:root{--bg:#f4f6f9;--card:#fff;--primary:#2563eb;--text:#18181b;--muted:#71717a;--border:#e4e4e7;}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,""PingFang SC"",sans-serif;background:var(--bg);color:var(--text);padding-bottom:24px;}
-header{position:sticky;top:0;z-index:10;background:rgba(255,255,255,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;}
-.brand{font-weight:700;font-size:17px;display:flex;align-items:center;gap:8px;}
-.tabs{display:flex;background:#eef2f6;border-radius:10px;padding:3px;gap:4px;}
-.tab{border:none;background:transparent;padding:7px 14px;border-radius:8px;font-size:14px;font-weight:600;color:var(--muted);cursor:pointer;position:relative;}
-.tab.active{background:#fff;color:var(--primary);box-shadow:0 1px 3px rgba(0,0,0,.08);}
-.badge{display:none;position:absolute;top:2px;right:4px;background:#ef4444;color:#fff;font-size:10px;padding:1px 5px;border-radius:99px;}
-main{max-width:860px;margin:0 auto;padding:14px;}
-.panel{display:none;}
-.panel.active{display:block;}
-.toolbar{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;}
-.search{flex:1;min-width:180px;padding:10px 14px;border:1px solid var(--border);border-radius:10px;font-size:15px;background:#fff;outline:none;}
-.search:focus{border-color:var(--primary);}
-.upload-btn{background:var(--primary);color:#fff;border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;}
-.crumb{font-size:13px;color:var(--muted);margin-bottom:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
-.crumb a{color:var(--primary);text-decoration:none;font-weight:500;}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;}
-.row{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #f4f4f5;gap:10px;}
-.row:last-child{border-bottom:none;}
-.fname{flex:1;color:var(--text);text-decoration:none;font-size:15px;word-break:break-all;display:flex;align-items:center;gap:8px;}
-.meta{display:flex;align-items:center;gap:10px;flex-shrink:0;font-size:12px;color:var(--muted);}
-.dl{padding:6px 12px;background:#eff6ff;color:var(--primary);border-radius:8px;text-decoration:none;font-weight:600;font-size:13px;}
-.prog{display:none;margin-bottom:12px;background:#fff;border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13px;}
-.chat-wrap{display:flex;flex-direction:column;height:calc(100vh - 110px);background:#fff;border:1px solid var(--border);border-radius:14px;overflow:hidden;}
-.chat-list{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;background:#f8fafc;}
-.msg{max-width:85%;padding:10px 12px;border-radius:12px;font-size:15px;line-height:1.45;word-break:break-word;position:relative;}
-.msg.pc{align-self:flex-start;background:#fff;border:1px solid var(--border);}
-.msg.ipad{align-self:flex-end;background:#dbeafe;border:1px solid #bfdbfe;}
-.msg-top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:4px;font-size:11px;color:var(--muted);}
-.copy-btn{border:none;background:#f1f5f9;color:#334155;padding:3px 8px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;}
-.chat-bar{display:flex;gap:8px;padding:10px;border-top:1px solid var(--border);background:#fff;}
-.chat-input{flex:1;padding:10px 12px;border:1px solid var(--border);border-radius:10px;font-size:15px;resize:none;height:44px;font-family:inherit;outline:none;}
-.send-btn{background:var(--primary);color:#fff;border:none;border-radius:10px;padding:0 18px;font-size:15px;font-weight:600;cursor:pointer;}
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#18181b;color:#fff;padding:8px 16px;border-radius:99px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:99;}
-.toast.show{opacity:1;}
-.read-btn{padding:6px 10px;background:#fef3c7;color:#b45309;border:none;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;}
-#readerOverlay{display:none;position:fixed;inset:0;background:#111;color:#fff;z-index:200;flex-direction:column;}
-#readerOverlay.open{display:flex;}
-.r-bar{position:fixed;left:0;right:0;background:rgba(17,17,17,.9);backdrop-filter:blur(8px);padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;z-index:210;transition:opacity .2s,transform .2s;}
-.r-top{top:0;border-bottom:1px solid #27272a;}
-.r-bot{bottom:0;border-top:1px solid #27272a;}
-.r-hidden .r-top{opacity:0;transform:translateY(-100%);pointer-events:none;}
-.r-hidden .r-bot{opacity:0;transform:translateY(100%);pointer-events:none;}
-.r-btn{background:#27272a;color:#f4f4f5;border:none;border-radius:8px;padding:6px 10px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;}
-.r-title{flex:1;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;}
-.r-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;position:relative;}
-.r-webtoon{max-width:900px;margin:0 auto;padding:0;}
-.r-webtoon img{width:100%;display:block;min-height:120px;background:#18181b;}
-.r-page-box{width:100%;height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none;}
-.r-page-box img{max-width:100%;max-height:100vh;object-fit:contain;}
-.r-slider{flex:1;margin:0 8px;}
-#chDrawer{display:none;position:fixed;inset:0;z-index:220;background:rgba(0,0,0,.55);}
-#chDrawer.open{display:flex;justify-content:flex-end;}
-.ch-panel{width:min(320px,82vw);height:100%;background:#18181b;color:#f4f4f5;display:flex;flex-direction:column;border-left:1px solid #27272a;}
-.ch-head{padding:14px 16px;font-weight:700;border-bottom:1px solid #27272a;display:flex;justify-content:space-between;align-items:center;}
-.ch-list{flex:1;overflow-y:auto;padding:8px;}
-.ch-item{padding:11px 12px;border-radius:8px;cursor:pointer;font-size:14px;margin-bottom:4px;word-break:break-all;}
-.ch-item.active{background:#2563eb;color:#fff;font-weight:600;}
-</style>
-</head>
-<body>
-<header>
-  <div class=""brand"">📡 KTLanDrop</div>
-  <div class=""tabs"">
-    <button class=""tab active"" onclick=""switchTab('files',this)"">📁 文件</button>
-    <button class=""tab"" onclick=""switchTab('chat',this)"">💬 文字<span id=""unread"" class=""badge"">0</span></button>
-  </div>
-</header>
-<main>
-  <section id=""tab-files"" class=""panel active"">
-    <div class=""toolbar"">
-      <input id=""search"" class=""search"" type=""search"" placeholder=""🔍 搜索当前目录文件..."" oninput=""renderFiles()"">
-      <label class=""upload-btn"">⬆️ 传文件给电脑<input id=""upInput"" type=""file"" multiple style=""display:none"" onchange=""uploadFiles(this.files)""></label>
-    </div>
-    <div id=""prog"" class=""prog""></div>
-    <div id=""crumb"" class=""crumb""></div>
-    <div id=""fileList"" class=""card""></div>
-  </section>
-  <section id=""tab-chat"" class=""panel"">
-    <div class=""chat-wrap"">
-      <div id=""chatList"" class=""chat-list""></div>
-      <div class=""chat-bar"">
-        <textarea id=""chatInput"" class=""chat-input"" placeholder=""输入或粘贴文字发给电脑...""></textarea>
-        <button class=""send-btn"" onclick=""sendChat()"">发送</button>
-      </div>
-    </div>
-  </section>
-</main>
-<div id=""toast"" class=""toast""></div>
-<div id=""readerOverlay"">
-  <div class=""r-bar r-top"">
-    <button class=""r-btn"" onclick=""closeReader()"">✕ 关闭</button>
-    <div id=""rTitle"" class=""r-title"">加载中...</div>
-    <button id=""rModeBtn"" class=""r-btn"" onclick=""toggleReadMode()"">📜 条漫</button>
-    <button id=""rDirBtn"" class=""r-btn"" onclick=""toggleRtl()"" style=""display:none"">右→左</button>
-    <button class=""r-btn"" onclick=""toggleDrawer(true)"">📑 目录</button>
-  </div>
-  <div id=""rBody"" class=""r-body""></div>
-  <div class=""r-bar r-bot"">
-    <button class=""r-btn"" onclick=""stepChapter(-1)"">◀ 上一话</button>
-    <input id=""rSlider"" class=""r-slider"" type=""range"" min=""1"" max=""1"" value=""1"" oninput=""jumpPage(this.value-1)"">
-    <span id=""rPageTxt"" style=""font-size:12px;min-width:48px;text-align:center"">1/1</span>
-    <button class=""r-btn"" onclick=""stepChapter(1)"">下一话 ▶</button>
-  </div>
-</div>
-<div id=""chDrawer"" onclick=""if(event.target===this)toggleDrawer(false)"">
-  <div class=""ch-panel"">
-    <div class=""ch-head""><span>📑 章节目录</span><button class=""r-btn"" onclick=""toggleDrawer(false)"">✕</button></div>
-    <div id=""chList"" class=""ch-list""></div>
-  </div>
-</div>
-<script>
-let curDir='', allItems=[], lastMsgId=0, unreadCount=0, curTab='files';
-function toast(t){const el=document.getElementById('toast');el.textContent=t;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),1800);}
-function switchTab(tab,btn){
-  curTab=tab;
-  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
-  btn.classList.add('active');
-  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
-  document.getElementById('tab-'+tab).classList.add('active');
-  if(tab==='chat'){unreadCount=0;document.getElementById('unread').style.display='none';const cl=document.getElementById('chatList');cl.scrollTop=cl.scrollHeight;}
-}
-function fmtSize(b){if(b>=1048576)return(b/1048576).toFixed(2)+' MB';if(b>=1024)return(b/1024).toFixed(1)+' KB';return b+' B';}
-function esc(s){return s.replace(/[&<>""']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','""':'&quot;',""'"":'&#39;'}[c]));}
-async function loadDir(dir){
-  const r=await fetch('/api/files?dir='+encodeURIComponent(dir));
-  const d=await r.json();
-  curDir=d.dir||''; allItems=d.items||[];
-  document.getElementById('search').value='';
-  renderCrumb(); renderFiles();
-}
-function renderCrumb(){
-  const c=document.getElementById('crumb');
-  let html='<a href=""javascript:loadDir(\'\')"">🏠 根目录</a>';
-  if(curDir){
-    const parts=curDir.split('/');
-    let acc='';
-    parts.forEach(p=>{acc=acc?(acc+'/'+p):p;html+=' / <a href=""javascript:loadDir(\''+esc(acc)+'\')"">'+esc(p)+'</a>';});
-  }
-  c.innerHTML=html;
-}
-function renderFiles(){
-  const q=document.getElementById('search').value.trim().toLowerCase();
-  const list=allItems.filter(x=>!q||x.name.toLowerCase().includes(q));
-  const box=document.getElementById('fileList');
-  if(!list.length){box.innerHTML='<div class=""row"" style=""color:#71717a"">暂无匹配文件</div>';return;}
-  box.innerHTML=list.map(x=>{
-    if(x.isDir) return `<div class=""row""><a class=""fname"" href=""javascript:loadDir('${esc(x.path)}')"">📁 ${esc(x.name)}/</a><span class=""meta""><button class=""read-btn"" onclick=""openReader('${esc(x.path)}')"">📖 阅读</button></span></div>`;
-    const u='/api/download?path='+encodeURIComponent(x.path);
-    const isZip=/\.(zip|cbz)$/i.test(x.name);
-    const readBtn=isZip?`<button class=""read-btn"" onclick=""openReader('${esc(x.path)}')"">📖 阅读</button>`:'';
-    return `<div class=""row""><a class=""fname"" href=""${u}"" target=""_blank"">📄 ${esc(x.name)}</a><span class=""meta""><span>${fmtSize(x.size)}</span>${readBtn}<a class=""dl"" href=""${u}&dl=1"">下载</a></span></div>`;
-  }).join('');
-}
-async function uploadFiles(files){
-  if(!files||!files.length)return;
-  const p=document.getElementById('prog'); p.style.display='block';
-  for(let i=0;i<files.length;i++){
-    const f=files[i];
-    p.textContent=`正在上传 (${i+1}/${files.length}): ${f.name}...`;
-    await new Promise((res,rej)=>{
-      const xhr=new XMLHttpRequest();
-      xhr.open('POST','/api/upload?name='+encodeURIComponent(f.name));
-      xhr.upload.onprogress=e=>{if(e.lengthComputable)p.textContent=`正在上传 (${i+1}/${files.length}): ${f.name} (${Math.round(e.loaded*100/e.total)}%)`;};
-      xhr.onload=()=>res(); xhr.onerror=()=>rej(); xhr.send(f);
-    });
-  }
-  p.textContent='✅ 上传完成！已保存到电脑接收目录';
-  document.getElementById('upInput').value='';
-  setTimeout(()=>p.style.display='none',3000);
-}
-function copyText(btn,text){
-  const ta=document.createElement('textarea');
-  ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
-  document.body.appendChild(ta); ta.focus(); ta.select();
-  try{document.execCommand('copy');toast('已复制到 iPad 剪贴板');btn.textContent='已复制';setTimeout(()=>btn.textContent='复制',1200);}
-  catch{toast('复制失败，请长按文本手动复制');}
-  document.body.removeChild(ta);
-}
-async function pollMsgs(){
-  try{
-    const r=await fetch('/api/messages?since='+lastMsgId);
-    const d=await r.json();
-    if(d.messages&&d.messages.length){
-      const cl=document.getElementById('chatList');
-      d.messages.forEach(m=>{
-        lastMsgId=Math.max(lastMsgId,m.id);
-        const div=document.createElement('div');
-        div.className='msg '+(m.sender==='iPad'?'ipad':'pc');
-        const top=document.createElement('div'); top.className='msg-top';
-        const info=document.createElement('span'); info.textContent=m.sender+' · '+m.time;
-        const btn=document.createElement('button'); btn.className='copy-btn'; btn.textContent='复制';
-        btn.onclick=()=>copyText(btn,m.text);
-        top.appendChild(info); top.appendChild(btn);
-        const body=document.createElement('div'); body.style.whiteSpace='pre-wrap'; body.textContent=m.text;
-        div.appendChild(top); div.appendChild(body);
-        cl.appendChild(div);
-        if(curTab!=='chat'&&m.sender!=='iPad'){unreadCount++;const b=document.getElementById('unread');b.textContent=unreadCount;b.style.display='inline-block';}
-      });
-      cl.scrollTop=cl.scrollHeight;
-    }
-  }catch{}
-}
-async function sendChat(){
-  const inp=document.getElementById('chatInput');
-  const txt=inp.value.trim(); if(!txt)return;
-  inp.value='';
-  await fetch('/api/messages',{method:'POST',body:txt});
-  pollMsgs();
-}
-loadDir(''); pollMsgs(); setInterval(pollMsgs,1500);
-
-let rInfo=null, rPage=0, rMode=localStorage.getItem('kt_mode')||'webtoon', rRtl=localStorage.getItem('kt_rtl')!=='0', touchX=0;
-function saveProgress(){
-  if(!rInfo||!rInfo.series)return;
-  localStorage.setItem('kt_prog_'+rInfo.series, JSON.stringify({path:rInfo.current,page:rPage}));
-}
-async function openReader(path, keepPage){
-  const ov=document.getElementById('readerOverlay');
-  ov.classList.add('open'); ov.classList.remove('r-hidden');
-  const body=document.getElementById('rBody');
-  body.onscroll=null; body.scrollTop=0;
-  const r=await fetch('/api/comic/info?path='+encodeURIComponent(path));
-  rInfo=await r.json();
-  if(!rInfo.pages||!rInfo.pages.length){toast('该目录或压缩包内没有图片');closeReader();return;}
-  rPage=0;
-  if(!keepPage&&rInfo.series){
-    try{
-      const saved=JSON.parse(localStorage.getItem('kt_prog_'+rInfo.series)||'null');
-      if(saved&&saved.path===rInfo.current&&saved.page>0&&saved.page<rInfo.pages.length){
-        rPage=saved.page; toast('已恢复到第 '+(rPage+1)+' 页');
-      }
-    }catch{}
-  }
-  document.getElementById('rTitle').textContent=rInfo.currentName||'阅读';
-  renderChapters(); renderReaderBody();
-}
-function closeReader(){document.getElementById('readerOverlay').classList.remove('open');toggleDrawer(false);}
-function toggleDrawer(open){document.getElementById('chDrawer').classList.toggle('open',open);}
-function renderChapters(){
-  const box=document.getElementById('chList');
-  box.innerHTML=(rInfo.chapters||[]).map(c=>`<div class=""ch-item ${c.path===rInfo.current?'active':''}"" onclick=""toggleDrawer(false);openReader('${esc(c.path)}',true)"">${c.type==='zip'?'📦':'📁'} ${esc(c.name)}</div>`).join('');
-}
-function toggleReadMode(){
-  rMode=(rMode==='webtoon')?'page':'webtoon';
-  localStorage.setItem('kt_mode',rMode);
-  renderReaderBody();
-}
-function toggleRtl(){
-  rRtl=!rRtl; localStorage.setItem('kt_rtl',rRtl?'1':'0');
-  document.getElementById('rDirBtn').textContent=rRtl?'右→左':'左→右';
-}
-function renderReaderBody(){
-  document.getElementById('rModeBtn').textContent=rMode==='webtoon'?'📜 条漫':'📖 页漫';
-  document.getElementById('rDirBtn').style.display=rMode==='page'?'inline-block':'none';
-  document.getElementById('rDirBtn').textContent=rRtl?'右→左':'左→右';
-  const sl=document.getElementById('rSlider');
-  sl.max=rInfo.pages.length; sl.value=rPage+1;
-  document.getElementById('rPageTxt').textContent=(rPage+1)+'/'+rInfo.pages.length;
-  const body=document.getElementById('rBody');
-  if(rMode==='webtoon'){
-    body.onscroll=null;
-    body.innerHTML='<div class=""r-webtoon"" onclick=""toggleBars()"">'+rInfo.pages.map((u,i)=>`<img loading=""lazy"" data-idx=""${i}"" src=""${u}"">`).join('')+'</div>';
-    body.scrollTop=0;
-    if(rPage>0){const t=body.querySelectorAll('img')[rPage];if(t)setTimeout(()=>t.scrollIntoView(),120);}
-    setTimeout(()=>{
-      body.onscroll=()=>{
-        const imgs=body.querySelectorAll('img');
-        for(let i=0;i<imgs.length;i++){
-          const rc=imgs[i].getBoundingClientRect();
-          if(rc.bottom>100){rPage=i;sl.value=i+1;document.getElementById('rPageTxt').textContent=(i+1)+'/'+rInfo.pages.length;saveProgress();break;}
-        }
-      };
-    },150);
-  }else{
-    body.onscroll=null;
-    body.innerHTML=`<div class=""r-page-box"" id=""rPageBox""><img id=""rCurImg"" src=""${rInfo.pages[rPage]}""></div>`;
-    const pb=document.getElementById('rPageBox');
-    pb.onclick=e=>{
-      const x=e.clientX/window.innerWidth;
-      if(x<0.3) turnPage(rRtl?1:-1);
-      else if(x>0.7) turnPage(rRtl?-1:1);
-      else toggleBars();
-    };
-    pb.ontouchstart=e=>{touchX=e.changedTouches[0].clientX;};
-    pb.ontouchend=e=>{
-      const dx=e.changedTouches[0].clientX-touchX;
-      if(Math.abs(dx)>45) turnPage((dx>0)==rRtl?1:-1);
-    };
-    preloadNext();
-  }
-  saveProgress();
-}
-function toggleBars(){document.getElementById('readerOverlay').classList.toggle('r-hidden');}
-function preloadNext(){
-  for(let k=1;k<=2;k++){if(rPage+k<rInfo.pages.length){const img=new Image();img.src=rInfo.pages[rPage+k];}}
-}
-function jumpPage(idx){
-  rPage=Math.max(0,Math.min(rInfo.pages.length-1,idx));
-  document.getElementById('rSlider').value=rPage+1;
-  document.getElementById('rPageTxt').textContent=(rPage+1)+'/'+rInfo.pages.length;
-  if(rMode==='webtoon'){const t=document.querySelectorAll('#rBody img')[rPage];if(t)t.scrollIntoView();}
-  else{const im=document.getElementById('rCurImg');if(im)im.src=rInfo.pages[rPage];preloadNext();}
-  saveProgress();
-}
-function turnPage(delta){
-  const next=rPage+delta;
-  if(next<0){stepChapter(-1);return;}
-  if(next>=rInfo.pages.length){stepChapter(1);return;}
-  jumpPage(next);
-}
-function stepChapter(delta){
-  if(!rInfo||!rInfo.chapters)return;
-  const idx=rInfo.chapters.findIndex(c=>c.path===rInfo.current);
-  const ni=idx+delta;
-  if(ni<0){toast('已经是第一话了');return;}
-  if(ni>=rInfo.chapters.length){toast('已经是最后一话了');return;}
-  openReader(rInfo.chapters[ni].path,true);
-}
-</script>
-</body>
-</html>";
     }
 }
