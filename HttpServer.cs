@@ -361,7 +361,8 @@ namespace KTLanDrop
             else if (post && path == "/api/messages")
                 HandlePostMessage(stream, request);
             else if (get && path == "/api/comic/info")
-                SendText(stream, 200, "OK", JsonType, ComicHelper.GetComicInfoJson(ShareRoot, GetQueryParam(query, "path")));
+                SendText(stream, 200, "OK", JsonType, ComicHelper.GetComicInfoJson(ShareRoot, GetQueryParam(query, "path"),
+                    GetQueryParam(query, "sizes") == "1"));
             else if ((get || head) && path == "/api/comic/page")
                 ComicHelper.ServeComicPage(stream, ShareRoot, GetQueryParam(query, "path"), GetQueryParam(query, "entry"), head);
             else if (get && path == "/api/comic/progress")

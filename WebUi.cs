@@ -150,10 +150,13 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
 .r-hidden .r-bot{opacity:0;transform:translateY(100%);pointer-events:none;}
 .r-btn{background:#27272a;color:#f4f4f5;border:none;border-radius:8px;padding:7px 11px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;}
 .r-title{flex:1;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;}
-.r-body{flex:1;min-height:0;width:100%;height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch;position:relative;background:#0a0a0c;}
-.r-body.page-mode{overflow:hidden;}
+.r-body{flex:1;min-height:0;width:100%;height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;touch-action:pan-y;position:relative;background:#0a0a0c;}
+.r-body.page-mode{overflow:hidden;touch-action:none;}
 .r-webtoon{width:100%;max-width:960px;margin:0 auto;padding:0;background:#0a0a0c;}
 .r-webtoon img{width:100%;max-width:100%;height:auto;display:block;background:#0a0a0c;}
+.r-webtoon img[width][height]{object-fit:contain;}
+.r-webtoon img.loading{background:#121216;}
+.r-webtoon img.loading:not([width]){min-height:45vh;}
 .r-page-box{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;user-select:none;background:#0a0a0c;}
 .r-page-box img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block;}
 .r-slider{flex:1;margin:0 8px;}
@@ -237,7 +240,7 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
 let curDir='', allItems=[], lastMsgId=0, serverSession='', unreadCount=0, curTab='files';
 let uploadQueue=[], isUploading=false, uploadSeq=1;
 let rInfo=null, rPage=0, rMode=localStorage.getItem('kt_mode')||'webtoon', rRtl=localStorage.getItem('kt_rtl')!=='0', touchX=0;
-let saveProgTimer=null;
+let saveProgTimer=null, rScrollHandler=null, rScrollRaf=0;
 
 function updateMetaTheme(readerOpen){
   const m=document.getElementById('metaThemeColor');
@@ -596,6 +599,16 @@ async function fetchServerProgress(series){
   return null;
 }
 
+function detachReaderScroll(){
+  const body=document.getElementById('rBody');
+  if(rScrollHandler){ body.removeEventListener('scroll', rScrollHandler); rScrollHandler=null; }
+  if(rScrollRaf){ cancelAnimationFrame(rScrollRaf); rScrollRaf=0; }
+}
+async function fetchComicInfo(path, includeSizes){
+  const url='/api/comic/info?path='+encodeURIComponent(path)+(includeSizes?'&sizes=1':'');
+  const response=await fetch(url);
+  return response.json();
+}
 async function openReader(path, keepPage){
   const ov=document.getElementById('readerOverlay');
   ov.classList.add('open'); ov.classList.remove('r-hidden');
@@ -603,11 +616,10 @@ async function openReader(path, keepPage){
   document.body.classList.add('reader-open');
   updateMetaTheme(true);
   const body=document.getElementById('rBody');
-  body.onscroll=null; body.scrollTop=0;
+  detachReaderScroll(); body.scrollTop=0;
   document.getElementById('rTitle').textContent='加载中...';
   try{
-    const r=await fetch('/api/comic/info?path='+encodeURIComponent(path));
-    rInfo=await r.json();
+    rInfo=await fetchComicInfo(path, rMode==='webtoon');
   }catch{
     toast('加载漫画信息失败'); closeReader(); return;
   }
@@ -638,6 +650,7 @@ async function openReader(path, keepPage){
 }
 
 function closeReader(){
+  detachReaderScroll();
   document.getElementById('readerOverlay').classList.remove('open');
   document.documentElement.classList.remove('reader-open');
   document.body.classList.remove('reader-open');
@@ -656,8 +669,22 @@ function renderChapters(){
     box.appendChild(item);
   });
 }
-function toggleReadMode(){
-  rMode=(rMode==='webtoon')?'page':'webtoon';
+async function toggleReadMode(){
+  const info=rInfo;
+  if(!info || !info.pages || !info.pages.length) return;
+  const previousMode=rMode;
+  const nextMode=previousMode==='webtoon'?'page':'webtoon';
+  if(nextMode==='webtoon' && !Array.isArray(info.pageSizes)){
+    try{
+      const sized=await fetchComicInfo(info.current, true);
+      if(Array.isArray(sized.pageSizes) && sized.pages.length===info.pages.length
+          && info.pages.every((url,i)=>url===sized.pages[i])){
+        info.pageSizes=sized.pageSizes;
+      }
+    }catch{}
+    if(info!==rInfo || rMode!==previousMode || !document.getElementById('readerOverlay').classList.contains('open')) return;
+  }
+  rMode=nextMode;
   localStorage.setItem('kt_mode',rMode);
   renderReaderBody();
 }
@@ -673,32 +700,58 @@ function renderReaderBody(){
   sl.max=rInfo.pages.length; sl.value=rPage+1;
   document.getElementById('rPageTxt').textContent=(rPage+1)+'/'+rInfo.pages.length;
   const body=document.getElementById('rBody');
+  detachReaderScroll();
   body.innerHTML='';
   body.classList.toggle('page-mode', rMode==='page');
   if(rMode==='webtoon'){
-    body.onscroll=null;
     const wrap=document.createElement('div'); wrap.className='r-webtoon';
     wrap.addEventListener('click', toggleBars);
+    const imgList=[];
     rInfo.pages.forEach((u,i)=>{
-      const img=document.createElement('img'); img.loading='lazy'; img.dataset.idx=String(i); img.src=u;
+      const img=document.createElement('img');
+      img.loading='lazy';
+      img.decoding='async';
+      img.className='loading';
+      img.dataset.idx=String(i);
+      const size=rInfo.pageSizes && rInfo.pageSizes[i];
+      if(size && size[0]>0 && size[1]>0){
+        img.width=size[0];
+        img.height=size[1];
+        img.style.aspectRatio=size[0]+' / '+size[1];
+      }
+      img.addEventListener('load', ()=>img.classList.remove('loading'), {once:true});
+      img.addEventListener('error', ()=>img.classList.remove('loading'), {once:true});
+      img.src=u;
       wrap.appendChild(img);
+      imgList.push(img);
     });
     body.appendChild(wrap);
     body.scrollTop=0;
-    if(rPage>0){const t=wrap.querySelectorAll('img')[rPage];if(t)setTimeout(()=>t.scrollIntoView(),120);}
+    if(rPage>0 && imgList[rPage]){ setTimeout(()=>imgList[rPage].scrollIntoView(), 120); }
+    const pageTxtEl=document.getElementById('rPageTxt');
     setTimeout(()=>{
-      body.onscroll=()=>{
-        const imgs=wrap.querySelectorAll('img');
-        for(let i=0;i<imgs.length;i++){
-          const rc=imgs[i].getBoundingClientRect();
-          if(rc.bottom>100){rPage=i;sl.value=i+1;document.getElementById('rPageTxt').textContent=(i+1)+'/'+rInfo.pages.length;saveProgress();break;}
-        }
+      rScrollHandler=()=>{
+        if(rScrollRaf) return;
+        rScrollRaf=requestAnimationFrame(()=>{
+          rScrollRaf=0;
+          let found=rPage;
+          for(let i=0;i<imgList.length;i++){
+            const rc=imgList[i].getBoundingClientRect();
+            if(rc.bottom>100){ found=i; break; }
+          }
+          if(found!==rPage){
+            rPage=found;
+            sl.value=found+1;
+            pageTxtEl.textContent=(found+1)+'/'+rInfo.pages.length;
+            saveProgress();
+          }
+        });
       };
-    },150);
+      body.addEventListener('scroll', rScrollHandler, {passive:true});
+    }, 150);
   }else{
-    body.onscroll=null;
     const pb=document.createElement('div'); pb.className='r-page-box'; pb.id='rPageBox';
-    const img=document.createElement('img'); img.id='rCurImg'; img.src=rInfo.pages[rPage];
+    const img=document.createElement('img'); img.id='rCurImg'; img.decoding='async'; img.src=rInfo.pages[rPage];
     pb.appendChild(img);
     pb.addEventListener('click', e=>{
       const x=e.clientX/window.innerWidth;
@@ -747,7 +800,7 @@ loadQuickShares();
 loadDir('');
 pollMsgs();
 setInterval(pollMsgs, 1500);
-setInterval(loadQuickShares, 5000);
+setInterval(()=>{ if(!document.getElementById('readerOverlay').classList.contains('open')) loadQuickShares(); }, 5000);
 </script>
 </body>
 </html>";
