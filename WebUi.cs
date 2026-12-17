@@ -28,8 +28,9 @@ html[data-theme=""dark""]{
   --msg-pc:#1e293b;--msg-ipad:#1d4ed8;--msg-ipad-bd:#2563eb;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-html,body{height:100%;}
+html{height:100%;background:var(--card);}
 body{
+  height:100%;
   margin:0;font-family:-apple-system,BlinkMacSystemFont,""SF Pro Text"",""PingFang SC"",sans-serif;
   background:var(--bg);color:var(--text);padding-bottom:24px;
   transition:background .2s,color .2s;
@@ -167,6 +168,11 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
 .ch-list{flex:1;overflow-y:auto;padding:8px;}
 .ch-item{padding:11px 12px;border-radius:9px;cursor:pointer;font-size:14px;margin-bottom:4px;word-break:break-all;}
 .ch-item.active{background:#2563eb;color:#fff;font-weight:600;}
+@media (display-mode:standalone){
+  header{padding-top:max(30px,calc(env(safe-area-inset-top) + 10px));}
+  .r-top{padding-top:max(30px,calc(env(safe-area-inset-top) + 10px));}
+  .ch-head{padding-top:max(30px,calc(env(safe-area-inset-top) + 14px));}
+}
 </style>
 </head>
 <body>

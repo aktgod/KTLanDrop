@@ -30,6 +30,9 @@ namespace KTLanDrop
         private Label _lblFwStatus;
         private Button _btnFw;
         private Button _btnSettings;
+        private Label _lblQrTip;
+        private Button _btnNetMode;
+        private bool _useTailscaleUrl;
         private TextBox _txtUrl;
         private PictureBox _picQr;
         private TextBox _txtShareDir;
@@ -186,7 +189,14 @@ namespace KTLanDrop
             // Card 1: Connection & QR
             Panel qrCard = CreateRoundedCard(0, 0, 368, 254);
             qrCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            Label lblQrTip = new Label { Text = "iPad 扫码或主屏幕直连", Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), ForeColor = TextMain, Location = new Point(14, 12), AutoSize = true };
+            _lblQrTip = new Label { Text = "iPad 扫码或主屏幕直连", Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), ForeColor = TextMain, Location = new Point(14, 12), AutoSize = true };
+            _btnNetMode = CreateFlatButton("Tailscale", SoftSlate, PrimaryBlue);
+            _btnNetMode.Size = new Size(76, 24);
+            _btnNetMode.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
+            _btnNetMode.Location = new Point(208, 10);
+            _btnNetMode.Visible = false;
+            _btnNetMode.Click += (s, e) => { _useTailscaleUrl = !_useTailscaleUrl; RefreshNetworkAndFirewall(); };
+
             Button btnRefreshIp = CreateFlatButton("刷新 IP", SoftSlate, TextMain);
             btnRefreshIp.Size = new Size(64, 24);
             btnRefreshIp.Font = new Font("Microsoft YaHei UI", 8.5f);
@@ -199,7 +209,7 @@ namespace KTLanDrop
             btnCopyUrl.Location = new Point(282, 210);
             btnCopyUrl.Size = new Size(72, 30);
             btnCopyUrl.Click += (s, e) => { if (!string.IsNullOrEmpty(_txtUrl.Text)) { Clipboard.SetText(_txtUrl.Text); btnCopyUrl.Text = "已复制"; } };
-            qrCard.Controls.AddRange(new Control[] { lblQrTip, btnRefreshIp, _picQr, _txtUrl, btnCopyUrl });
+            qrCard.Controls.AddRange(new Control[] { _lblQrTip, _btnNetMode, btnRefreshIp, _picQr, _txtUrl, btnCopyUrl });
 
             // Card 2: Quick Drag-and-Drop Share Box
             Panel quickCard = CreateRoundedCard(0, 264, 368, 152);
@@ -757,15 +767,49 @@ namespace KTLanDrop
 
         private void RefreshNetworkAndFirewall()
         {
-            string ip = FirewallHelper.GetBestLanIp();
+            string tsIp = FirewallHelper.GetTailscaleIp();
+            bool hasTs = !string.IsNullOrEmpty(tsIp);
+            if (!hasTs) _useTailscaleUrl = false;
+
+            if (_btnNetMode != null)
+            {
+                _btnNetMode.Visible = hasTs;
+                if (_useTailscaleUrl)
+                {
+                    _btnNetMode.Text = "切回局域网";
+                    _btnNetMode.BackColor = PrimaryBlue;
+                    _btnNetMode.ForeColor = Color.White;
+                }
+                else
+                {
+                    _btnNetMode.Text = "Tailscale";
+                    _btnNetMode.BackColor = SoftSlate;
+                    _btnNetMode.ForeColor = PrimaryBlue;
+                }
+            }
+            if (_lblQrTip != null)
+            {
+                _lblQrTip.Text = _useTailscaleUrl ? "Tailscale 远程访问" : "iPad 扫码或主屏幕直连";
+            }
+
+            string ip = (_useTailscaleUrl && hasTs) ? tsIp : FirewallHelper.GetBestLanIp();
             string url = "http://" + ip + ":" + _port;
             _txtUrl.Text = url;
             if (_picQr.Image != null) _picQr.Image.Dispose();
             _picQr.Image = QrGenerator.Generate(url, 6);
 
             bool ok = FirewallHelper.IsFirewallRulePresent(_port);
-            _lblFwStatus.Text = ok ? "防火墙已放行 (局域网)" : "未配置防火墙规则";
-            _lblFwStatus.ForeColor = ok ? StatusGreen : StatusAmber;
+            if (ok && hasTs)
+            {
+                bool tsOk = FirewallHelper.IsTailscaleRuleAllowed(_port);
+                _lblFwStatus.Text = tsOk ? "防火墙已放行 (局域网+远程)" : "防火墙未放行 Tailscale";
+                _lblFwStatus.ForeColor = tsOk ? StatusGreen : StatusAmber;
+            }
+            else
+            {
+                _lblFwStatus.Text = ok ? "防火墙已放行 (局域网)" : "未配置防火墙规则";
+                _lblFwStatus.ForeColor = ok ? StatusGreen : StatusAmber;
+            }
         }
 
         private void BtnFw_Click(object sender, EventArgs e)
@@ -774,7 +818,9 @@ namespace KTLanDrop
             if (FirewallHelper.AddLanFirewallRuleWithUac(_port, out err))
             {
                 RefreshNetworkAndFirewall();
-                MessageBox.Show("已添加局域网防火墙放行规则（端口 " + _port + "），以后启动不再弹窗！", "KTLanDrop", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                bool hasTs = !string.IsNullOrEmpty(FirewallHelper.GetTailscaleIp());
+                string scope = hasTs ? "局域网 + Tailscale 远程" : "局域网";
+                MessageBox.Show("已添加防火墙放行规则（端口 " + _port + "，" + scope + "），以后启动不再弹窗！", "KTLanDrop", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else
             {
