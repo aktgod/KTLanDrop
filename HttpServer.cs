@@ -67,6 +67,7 @@ namespace KTLanDrop
             lock (_connectionLock)
             {
                 if (_running) return;
+                CompanionUploadManager.Start();
                 TcpListener listener = new TcpListener(IPAddress.Any, Port);
                 listener.Start();
                 _listener = listener;
@@ -344,7 +345,9 @@ namespace KTLanDrop
             // No representation validators are advertised. Fall back to the full file on If-Range.
             string range = request.HasIfRange ? null : request.Range;
 
-            if (get && path == "/")
+            if (path.StartsWith("/api/companion/", StringComparison.Ordinal))
+                HandleCompanion(stream, request, path, query);
+            else if (get && path == "/")
                 SendText(stream, 200, "OK", "text/html; charset=utf-8", WebUi.Html);
             else if (get && path == "/api/files")
                 HandleListFiles(stream, GetQueryParam(query, "dir"));
@@ -371,6 +374,56 @@ namespace KTLanDrop
                 HandleSaveProgress(stream, request);
             else
                 SendNotFound(stream, head);
+        }
+
+        private void HandleCompanion(NetworkStream stream, Request request, string path, string query)
+        {
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            try
+            {
+                string operation;
+                string body = null;
+                byte[] chunk = null;
+                switch (request.Method + " " + path)
+                {
+                    case "GET /api/companion/info": operation = "info"; break;
+                    case "GET /api/companion/uploads/status": operation = "status"; break;
+                    case "POST /api/companion/uploads/init":
+                    case "POST /api/companion/uploads/complete":
+                        operation = path.EndsWith("/init", StringComparison.Ordinal) ? "init" : "complete";
+                        body = ReadTextBody(stream, request, operation == "init" ? 65536 : 16384);
+                        if (body == null)
+                            throw new CompanionUploadManager.Failure(400, "invalid_json", "Invalid request body.");
+                        break;
+                    case "PUT /api/companion/uploads/chunk":
+                        operation = "chunk";
+                        if (request.ContentLength <= 0 || request.ContentLength > CompanionUploadManager.ChunkSize)
+                            throw new CompanionUploadManager.Failure(400, "chunk_out_of_range", "Invalid chunk length.");
+                        using (var buffer = new MemoryStream((int)request.ContentLength))
+                        {
+                            if (!ReadBody(stream, request, buffer))
+                                throw new CompanionUploadManager.Failure(400, "incomplete_chunk", "Incomplete chunk.");
+                            chunk = buffer.GetBuffer();
+                        }
+                        break;
+                    default:
+                        throw new CompanionUploadManager.Failure(404, "not_found", "Unknown companion endpoint.");
+                }
+                string received;
+                var manager = new CompanionUploadManager(() => ReceiveRoot);
+                object result = manager.Execute(operation, GetQueryParam(query, "uploadId"),
+                    GetQueryParam(query, "offset"), body, chunk, out received);
+                var handler = OnFileReceived;
+                if (received != null && handler != null)
+                {
+                    try { handler(received); } catch (InvalidOperationException) { }
+                }
+                SendText(stream, 200, "OK", JsonType, serializer.Serialize(result));
+            }
+            catch (CompanionUploadManager.Failure error)
+            {
+                SendText(stream, error.Status, "Companion Error", JsonType, serializer.Serialize(error.Body));
+            }
         }
 
         private void HandleListFiles(NetworkStream stream, string relDir)
