@@ -32,6 +32,9 @@ interface TransferTaskDao {
     @Query("SELECT COUNT(*) FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading')")
     suspend fun countActive(): Int
 
+    @Query("SELECT * FROM transfer_tasks")
+    suspend fun listAllOnce(): List<TransferTaskEntity>
+
     @Query("SELECT * FROM transfer_tasks WHERE mediaKey = :mediaKey LIMIT 1")
     suspend fun findByMediaKey(mediaKey: String): TransferTaskEntity?
 
@@ -40,6 +43,9 @@ interface TransferTaskDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(task: TransferTaskEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(tasks: List<TransferTaskEntity>)
 
     @Query("UPDATE transfer_tasks SET status = :status, errorMessage = :error, updatedAtMs = :now WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String, error: String? = null, now: Long = System.currentTimeMillis())

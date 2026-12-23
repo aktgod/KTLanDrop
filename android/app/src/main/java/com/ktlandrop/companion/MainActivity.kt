@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.Settings
@@ -44,6 +45,7 @@ import com.ktlandrop.companion.data.db.MediaCategory
 import com.ktlandrop.companion.ui.BackupScreen
 import com.ktlandrop.companion.ui.CompanionViewModel
 import com.ktlandrop.companion.ui.KTLanDropTheme
+import com.ktlandrop.companion.ui.MessagesScreen
 import com.ktlandrop.companion.ui.PcFilesScreen
 import com.ktlandrop.companion.ui.QueueScreen
 import com.ktlandrop.companion.ui.SettingsScreen
@@ -72,6 +74,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val phoneShareState by viewModel.phoneShareState.collectAsStateWithLifecycle()
     val pcBrowserState by viewModel.pcBrowserState.collectAsStateWithLifecycle()
+    val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
     val probeState by viewModel.probeState.collectAsStateWithLifecycle()
     val scanSummary by viewModel.scanSummary.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
@@ -127,7 +130,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.enqueueManualUris(uris, null)
-            selectedTab = 2
+            selectedTab = 3
         }
     }
 
@@ -136,7 +139,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.enqueueManualUris(uris, MediaCategory.MUSIC)
-            selectedTab = 2
+            selectedTab = 3
         }
     }
 
@@ -145,7 +148,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.enqueueManualUris(uris, null)
-            selectedTab = 2
+            selectedTab = 3
         }
     }
 
@@ -171,7 +174,8 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                         when (selectedTab) {
                             0 -> "KTLanDrop 传输"
                             1 -> "电脑共享文件"
-                            2 -> "传输队列"
+                            2 -> "文本互传"
+                            3 -> "传输队列"
                             else -> "连接与设置"
                         }
                     )
@@ -196,12 +200,18 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Rounded.Queue, contentDescription = null) },
-                    label = { Text("队列") }
+                    icon = { Icon(Icons.Rounded.Chat, contentDescription = null) },
+                    label = { Text("文本") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Rounded.Queue, contentDescription = null) },
+                    label = { Text("队列") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                     label = { Text("设置") }
                 )
@@ -234,7 +244,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                     onStartBackup = { viewModel.scanAndStartBackup() },
                     onPauseTransfer = { viewModel.pauseTransfer() },
                     onResumeTransfer = { viewModel.resumeTransfer() },
-                    onOpenSettings = { selectedTab = 3 }
+                    onOpenSettings = { selectedTab = 4 }
                 )
                 1 -> PcFilesScreen(
                     browserState = pcBrowserState,
@@ -244,7 +254,12 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                     onDownloadFile = { viewModel.downloadPcFile(it) },
                     onDownloadQuickShare = { viewModel.downloadPcQuickShare(it) }
                 )
-                2 -> QueueScreen(
+                2 -> MessagesScreen(
+                    state = messagesState,
+                    onPoll = { viewModel.pollMessages(it) },
+                    onSend = { viewModel.sendTextMessage(it) }
+                )
+                3 -> QueueScreen(
                     tasks = tasks,
                     speedBytesPerSec = transferState.speedBytesPerSec,
                     onRetryAll = { viewModel.resumeTransfer() },

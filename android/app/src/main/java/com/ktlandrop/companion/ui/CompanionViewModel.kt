@@ -12,6 +12,7 @@ import com.ktlandrop.companion.data.ConnectionMode
 import com.ktlandrop.companion.data.db.MediaCategory
 import com.ktlandrop.companion.data.db.TaskStatus
 import com.ktlandrop.companion.data.db.TransferTaskEntity
+import com.ktlandrop.companion.network.ChatMessageItem
 import com.ktlandrop.companion.network.CompanionInfo
 import com.ktlandrop.companion.network.PcFileItem
 import com.ktlandrop.companion.network.PcQuickShareItem
@@ -49,6 +50,13 @@ data class PcBrowserState(
     val error: String? = null
 )
 
+data class MessagesUiState(
+    val messages: List<ChatMessageItem> = emptyList(),
+    val session: String = "",
+    val sending: Boolean = false,
+    val error: String? = null
+)
+
 class CompanionViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as KTLanDropApp
@@ -77,6 +85,9 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _pcBrowserState = MutableStateFlow(PcBrowserState())
     val pcBrowserState: StateFlow<PcBrowserState> = _pcBrowserState.asStateFlow()
+
+    private val _messagesState = MutableStateFlow(MessagesUiState())
+    val messagesState: StateFlow<MessagesUiState> = _messagesState.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -279,10 +290,11 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 _scanSummary.value = summary
 
-                var enqueued = 0
+                val existingByKey = taskDao.listAllOnce().associateBy { it.mediaKey }
+                val batch = ArrayList<TransferTaskEntity>(summary.pendingItems.size)
                 var estimatedBytes = 0L
                 for (item in summary.pendingItems) {
-                    val existing = taskDao.findByMediaKey(item.mediaKey)
+                    val existing = existingByKey[item.mediaKey]
                     if (existing != null && existing.status in listOf(
                             TaskStatus.QUEUED,
                             TaskStatus.HASHING,
@@ -297,7 +309,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                         existing.targetPcId == info.pcId &&
                         existing.targetLibraryId == info.libraryId
 
-                    taskDao.upsert(
+                    batch.add(
                         TransferTaskEntity(
                             id = existing?.id ?: 0L,
                             mediaKey = item.mediaKey,
@@ -316,9 +328,12 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                             errorMessage = null
                         )
                     )
-                    enqueued++
                     estimatedBytes += item.size
                 }
+                if (batch.isNotEmpty()) {
+                    taskDao.upsertAll(batch)
+                }
+                val enqueued = batch.size
 
                 val activeCount = taskDao.countActive()
                 if (enqueued == 0 && activeCount == 0) {
@@ -448,6 +463,57 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
             PhoneShareController.stop(app)
         } else {
             PhoneShareController.start(app)
+        }
+    }
+
+    fun pollMessages(silent: Boolean = true) {
+        viewModelScope.launch {
+            try {
+                val cur = settingsRepo.current()
+                val endpoint = _probeState.value.info?.endpoint
+                    ?: app.apiClient.resolveEndpoint(cur).endpoint
+                val st = _messagesState.value
+                val since = st.messages.lastOrNull()?.id ?: 0L
+                val res = app.apiClient.getMessages(endpoint, since, st.session)
+                val merged = if (res.reset) {
+                    res.messages
+                } else {
+                    val existingIds = st.messages.map { it.id }.toHashSet()
+                    st.messages + res.messages.filter { !existingIds.contains(it.id) }
+                }
+                _messagesState.value = st.copy(
+                    messages = merged,
+                    session = res.session,
+                    error = null
+                )
+            } catch (t: Throwable) {
+                if (!silent) {
+                    _messagesState.value = _messagesState.value.copy(
+                        error = t.message ?: "获取消息失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendTextMessage(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            _messagesState.value = _messagesState.value.copy(sending = true, error = null)
+            try {
+                val cur = settingsRepo.current()
+                val info = app.apiClient.resolveEndpoint(cur)
+                _probeState.value = ConnectionProbeState(probing = false, info = info)
+                app.apiClient.sendMessage(info.endpoint, trimmed)
+                _messagesState.value = _messagesState.value.copy(sending = false)
+                pollMessages(silent = true)
+            } catch (t: Throwable) {
+                _messagesState.value = _messagesState.value.copy(
+                    sending = false,
+                    error = t.message ?: "发送失败"
+                )
+            }
         }
     }
 

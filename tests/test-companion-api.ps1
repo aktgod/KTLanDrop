@@ -13,10 +13,14 @@ Add-Type -AssemblyName System.Net.Http
 [void][System.Reflection.Assembly]::LoadFrom((Resolve-Path $ExePath).Path)
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ktlandrop-e2e-" + [Guid]::NewGuid().ToString("N"))
+$storeDir = Join-Path $tempRoot "store"
 $recvDir1 = Join-Path $tempRoot "recv1"
 $recvDir2 = Join-Path $tempRoot "recv2"
+New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
 New-Item -ItemType Directory -Path $recvDir1 -Force | Out-Null
 New-Item -ItemType Directory -Path $recvDir2 -Force | Out-Null
+$prevStoreDir = $env:KTLANDROP_STORE_DIR
+$env:KTLANDROP_STORE_DIR = $storeDir
 
 $baseUrl = "http://127.0.0.1:$Port"
 $http = New-Object System.Net.Http.HttpClient
@@ -204,6 +208,7 @@ try {
 
     Write-Host "`n[PASS] All 8 Companion API E2E checks passed!" -ForegroundColor Green
 } finally {
+    $env:KTLANDROP_STORE_DIR = $prevStoreDir
     if ($server -ne $null) { $server.Dispose() }
     $http.Dispose()
     if (Test-Path $tempRoot) {

@@ -1,6 +1,8 @@
 package com.ktlandrop.companion.transfer
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.SystemClock
 import com.ktlandrop.companion.data.SettingsRepository
@@ -69,6 +71,9 @@ class UploadEngine(
             var activeInfo: CompanionInfo
             try {
                 val settings = settingsRepository.current()
+                if (settings.wifiOnly && !isWifiConnected()) {
+                    throw IOException("当前已开启「仅 Wi-Fi 同步」，请连接 Wi-Fi 后继续")
+                }
                 activeInfo = apiClient.resolveEndpoint(settings)
                 if (!activeInfo.receiveConfigured || activeInfo.libraryId.isBlank()) {
                     throw IOException("电脑端未配置接收目录，请先在电脑端设置接收目录")
@@ -369,12 +374,32 @@ class UploadEngine(
                 if (cancelRequested || attempt >= 3) throw e
                 delay(1000L * attempt)
                 val settings = settingsRepository.current()
+                if (settings.wifiOnly && !isWifiConnected()) {
+                    throw IOException("Wi-Fi 已断开（已开启仅 Wi-Fi 同步）")
+                }
                 val reResolved = runCatching { apiClient.resolveEndpoint(settings) }.getOrNull()
                 if (reResolved != null && reResolved.pcId == info.pcId && reResolved.libraryId == info.libraryId) {
                     info = reResolved
                 }
             }
         }
+    }
+
+    private fun isWifiConnected(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            return true
+        }
+        // When Tailscale VPN is active, activeNetwork has TRANSPORT_VPN; check underlying networks for Wi-Fi
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            @Suppress("DEPRECATION")
+            return cm.allNetworks.any { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            }
+        }
+        return false
     }
 
     private fun verifyLibraryMatch(returnedLibraryId: String, expectedLibraryId: String) {

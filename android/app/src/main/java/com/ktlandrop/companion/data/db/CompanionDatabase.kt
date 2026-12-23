@@ -24,7 +24,7 @@ abstract class CompanionDatabase : RoomDatabase() {
                     context.applicationContext,
                     CompanionDatabase::class.java,
                     "ktlandrop_companion.db"
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).build().also { instance = it }
             }
         }
     }

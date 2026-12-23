@@ -54,6 +54,19 @@ data class PcQuickShareItem(
     val size: Long
 )
 
+data class ChatMessageItem(
+    val id: Long,
+    val sender: String,
+    val text: String,
+    val time: String
+)
+
+data class ChatMessagesResult(
+    val session: String,
+    val reset: Boolean,
+    val messages: List<ChatMessageItem>
+)
+
 sealed class InitUploadResult {
     data class Duplicate(val libraryId: String, val relativePath: String) : InitUploadResult()
     data class Uploading(
@@ -138,6 +151,7 @@ class CompanionApiClient {
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val textMediaType = "text/plain; charset=utf-8".toMediaType()
     private val octetMediaType = "application/octet-stream".toMediaType()
 
     suspend fun resolveEndpoint(settings: CompanionSettings): CompanionInfo = withContext(Dispatchers.IO) {
@@ -443,6 +457,61 @@ class CompanionApiClient {
         }
         val req = Request.Builder().url(url).get().build()
         return downloadClient.newCall(req).execute()
+    }
+
+    suspend fun getMessages(
+        endpoint: String,
+        since: Long,
+        session: String
+    ): ChatMessagesResult = withContext(Dispatchers.IO) {
+        val url = "${endpoint.trimEnd('/')}/api/messages".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("since", since.toString())
+            .addQueryParameter("session", session)
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        probeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful) {
+                throw toApiException(resp.code, json, body)
+            }
+            val arr = json.optJSONArray("messages")
+            val list = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            ChatMessageItem(
+                                id = obj.optLong("id", 0L),
+                                sender = obj.optString("sender"),
+                                text = obj.optString("text"),
+                                time = obj.optString("time")
+                            )
+                        )
+                    }
+                }
+            }
+            ChatMessagesResult(
+                session = json.optString("session"),
+                reset = json.optBoolean("reset", false),
+                messages = list
+            )
+        }
+    }
+
+    suspend fun sendMessage(endpoint: String, text: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${endpoint.trimEnd('/')}/api/messages")
+            .post(text.toByteArray(Charsets.UTF_8).toRequestBody(textMediaType))
+            .build()
+        probeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw toApiException(resp.code, json, body)
+            }
+        }
     }
 
     private fun parseJsonOrThrow(httpCode: Int, body: String): JSONObject {

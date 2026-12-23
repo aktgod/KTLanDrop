@@ -12,8 +12,15 @@ namespace KTLanDrop
     internal sealed class CompanionUploadStore
     {
         internal const string Staging = ".ktlandrop-staging";
-        private static readonly string DirectoryPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KTLanDrop");
+        private static string ResolveDirectoryPath()
+        {
+            string custom = Environment.GetEnvironmentVariable("KTLANDROP_STORE_DIR");
+            if (!string.IsNullOrWhiteSpace(custom)) return Path.GetFullPath(custom.Trim());
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KTLanDrop");
+        }
+
+        private static readonly string DirectoryPath = ResolveDirectoryPath();
         private static readonly string MetaPath = Path.Combine(DirectoryPath, "companion_meta.json");
         private static readonly string IndexPath = Path.Combine(DirectoryPath, "companion_index.json");
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };

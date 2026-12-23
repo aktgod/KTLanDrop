@@ -10,7 +10,7 @@ object PhoneWebUi {
 <style>
   :root {
     --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc;
-    --primary: #3b82f6; --border: #334155;
+    --primary: #3b82f6; --border: #334155; --ok: #10b981;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
@@ -22,10 +22,18 @@ object PhoneWebUi {
   .tab.active { background: var(--primary); border-color: var(--primary); font-weight: 600; }
   main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 48px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
-  select { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 12px; border-radius: 10px; font-size: 14px; }
+  select, .tbtn { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 12px; border-radius: 10px; font-size: 14px; cursor: pointer; }
+  .tbtn.active { background: var(--primary); border-color: var(--primary); font-weight: 600; }
+  .tbtn.ok { background: var(--ok); border-color: var(--ok); color: #052e16; font-weight: 700; }
+  .tbtn:disabled { opacity: .45; cursor: not-allowed; }
   .status { color: var(--muted); font-size: 13px; margin-left: auto; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
-  .item { background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+  .item { position: relative; background: var(--card); border: 2px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s; }
+  .item.selectable { cursor: pointer; }
+  .item.selected { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(59,130,246,.35); }
+  .check-badge { display: none; position: absolute; top: 8px; right: 8px; width: 24px; height: 24px; border-radius: 999px; border: 2px solid #fff; background: rgba(15,23,42,.65); color: #fff; font-size: 14px; font-weight: 700; align-items: center; justify-content: center; }
+  .item.selectable .check-badge { display: flex; }
+  .item.selected .check-badge { background: var(--primary); border-color: var(--primary); }
   .thumb-wrap { height: 150px; background: #0b1220; display: flex; align-items: center; justify-content: center; overflow: hidden; }
   .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; }
   .icon-box { font-size: 38px; opacity: .75; }
@@ -52,13 +60,19 @@ object PhoneWebUi {
   <div id="errorBox" class="err" style="display:none"></div>
   <div class="toolbar">
     <select id="albumSelect"><option value="">全部相册</option></select>
+    <button class="tbtn" id="multiToggleBtn">多选下载</button>
+    <button class="tbtn" id="selectAllBtn" style="display:none">全选已加载</button>
+    <button class="tbtn ok" id="batchDownloadBtn" style="display:none" disabled>下载所选 (0)</button>
     <span class="status" id="statusText">正在认证...</span>
   </div>
   <div class="grid" id="grid"></div>
   <button class="more" id="loadMoreBtn" style="display:none">加载更多</button>
 </main>
 <script>
-const state = { category: 'photo', bucketId: '', offset: 0, limit: 60, hasMore: false, albums: [] };
+const state = {
+  category: 'photo', bucketId: '', offset: 0, limit: 60, hasMore: false,
+  albums: [], multiMode: false, selected: new Map(), loadedItems: []
+};
 
 function fmtSize(n) {
   if (n < 1024) return n + ' B';
@@ -71,6 +85,26 @@ function showError(msg) {
   const el = document.getElementById('errorBox');
   el.textContent = msg;
   el.style.display = 'block';
+}
+
+function updateSelectionUi() {
+  const toggleBtn = document.getElementById('multiToggleBtn');
+  const allBtn = document.getElementById('selectAllBtn');
+  const dlBtn = document.getElementById('batchDownloadBtn');
+  toggleBtn.classList.toggle('active', state.multiMode);
+  toggleBtn.textContent = state.multiMode ? '退出多选' : '多选下载';
+  allBtn.style.display = state.multiMode ? 'inline-block' : 'none';
+  dlBtn.style.display = state.multiMode ? 'inline-block' : 'none';
+  dlBtn.disabled = state.selected.size === 0;
+  dlBtn.textContent = '下载所选 (' + state.selected.size + ')';
+
+  document.querySelectorAll('.item').forEach(el => {
+    const id = el.dataset.id;
+    el.classList.toggle('selectable', state.multiMode);
+    el.classList.toggle('selected', state.selected.has(id));
+    const badge = el.querySelector('.check-badge');
+    if (badge) badge.textContent = state.selected.has(id) ? '✓' : '';
+  });
 }
 
 async function authIfNeeded() {
@@ -110,7 +144,10 @@ function renderAlbumSelect() {
 async function loadMedia(reset) {
   if (reset) {
     state.offset = 0;
+    state.loadedItems = [];
+    state.selected.clear();
     document.getElementById('grid').innerHTML = '';
+    updateSelectionUi();
   }
   document.getElementById('statusText').textContent = '加载中...';
   const params = new URLSearchParams({
@@ -126,8 +163,10 @@ async function loadMedia(reset) {
   const grid = document.getElementById('grid');
 
   items.forEach(item => {
+    state.loadedItems.push(item);
     const card = document.createElement('div');
-    card.className = 'item';
+    card.className = 'item' + (state.multiMode ? ' selectable' : '');
+    card.dataset.id = item.id;
     const isVisual = item.category === 'photo' || item.category === 'video';
     const thumbHtml = isVisual
       ? '<img loading="lazy" src="/api/thumbnail?id=' + encodeURIComponent(item.id) + '" alt="" />'
@@ -135,6 +174,7 @@ async function loadMedia(reset) {
     const dlUrl = '/api/download?id=' + encodeURIComponent(item.id) + '&dl=1';
     const viewUrl = '/api/download?id=' + encodeURIComponent(item.id);
     card.innerHTML =
+      '<div class="check-badge"></div>' +
       '<div class="thumb-wrap">' + thumbHtml + '</div>' +
       '<div class="meta">' +
         '<div class="name" title="' + item.name.replace(/"/g, '&quot;') + '">' + item.name + '</div>' +
@@ -144,6 +184,13 @@ async function loadMedia(reset) {
           '<a class="btn" href="' + dlUrl + '">下载</a>' +
         '</div>' +
       '</div>';
+    card.addEventListener('click', (ev) => {
+      if (!state.multiMode) return;
+      if (ev.target.tagName === 'A') ev.preventDefault();
+      if (state.selected.has(item.id)) state.selected.delete(item.id);
+      else state.selected.set(item.id, item);
+      updateSelectionUi();
+    });
     grid.appendChild(card);
   });
 
@@ -152,6 +199,41 @@ async function loadMedia(reset) {
   document.getElementById('loadMoreBtn').style.display = state.hasMore ? 'block' : 'none';
   document.getElementById('statusText').textContent = '已加载 ' + state.offset + ' 项';
 }
+
+document.getElementById('multiToggleBtn').addEventListener('click', () => {
+  state.multiMode = !state.multiMode;
+  if (!state.multiMode) state.selected.clear();
+  updateSelectionUi();
+});
+
+document.getElementById('selectAllBtn').addEventListener('click', () => {
+  if (state.selected.size === state.loadedItems.length) {
+    state.selected.clear();
+  } else {
+    state.loadedItems.forEach(item => state.selected.set(item.id, item));
+  }
+  updateSelectionUi();
+});
+
+document.getElementById('batchDownloadBtn').addEventListener('click', async () => {
+  const list = Array.from(state.selected.values());
+  if (list.length === 0) return;
+  const dlBtn = document.getElementById('batchDownloadBtn');
+  dlBtn.disabled = true;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    document.getElementById('statusText').textContent = '正在触发批量下载 (' + (i + 1) + '/' + list.length + ')：' + item.name;
+    const a = document.createElement('a');
+    a.href = '/api/download?id=' + encodeURIComponent(item.id) + '&dl=1';
+    a.download = item.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    await new Promise(r => setTimeout(r, 400));
+  }
+  document.getElementById('statusText').textContent = '已触发 ' + list.length + ' 个文件下载（若浏览器提示允许多个文件下载请点允许）';
+  dlBtn.disabled = false;
+});
 
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', async () => {
