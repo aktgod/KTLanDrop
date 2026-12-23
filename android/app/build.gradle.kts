@@ -13,8 +13,8 @@ android {
         applicationId = "com.ktlandrop.companion"
         minSdk = 34
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.3.0-beta1"
+        versionCode = 2
+        versionName = "1.4.0"
     }
 
     buildTypes {

@@ -2,6 +2,7 @@ package com.ktlandrop.companion.transfer
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import com.ktlandrop.companion.data.SettingsRepository
 import com.ktlandrop.companion.data.db.CompanionDatabase
 import com.ktlandrop.companion.data.db.MediaCategory
@@ -34,6 +35,7 @@ data class TransferRuntimeState(
     val currentFileName: String = "",
     val currentReceivedBytes: Long = 0L,
     val currentTotalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
     val statusText: String = "空闲",
     val lastError: String? = null
 )
@@ -62,7 +64,7 @@ class UploadEngine(
             val taskDao = database.transferTaskDao()
 
             _state.value = TransferRuntimeState(isRunning = true, statusText = "正在连接电脑...")
-            onProgressNotification("KTLanDrop 备份", "正在连接电脑...", 0, 0)
+            onProgressNotification("KTLanDrop 传输", "正在连接电脑...", 0, 0)
 
             var activeInfo: CompanionInfo
             try {
@@ -98,7 +100,6 @@ class UploadEngine(
                         "局域网 · ${activeInfo.pcName}"
                     }
 
-                    // Strict target binding: never silently redirect a queued task to a different PC or library
                     val boundPc = task.targetPcId
                     val boundLib = task.targetLibraryId
                     if ((!boundPc.isNullOrBlank() && boundPc != activeInfo.pcId) ||
@@ -163,11 +164,12 @@ class UploadEngine(
                     val finalText = when {
                         cancelRequested -> "已暂停"
                         failedCount > 0 -> "本轮结束（$failedCount 项失败，可在队列重试）"
-                        else -> "同步队列已完成"
+                        else -> "传输队列已完成"
                     }
                     _state.value = _state.value.copy(
                         isRunning = false,
                         currentFileName = "",
+                        speedBytesPerSec = 0L,
                         statusText = finalText
                     )
                 }
@@ -185,7 +187,6 @@ class UploadEngine(
         var info = initialInfo
         val uri = Uri.parse(task.contentUri)
 
-        // 1. Compute SHA-256 if missing (with cancellation support)
         val sha256 = task.sha256?.takeIf { it.length == 64 } ?: run {
             taskDao.updateStatus(task.id, TaskStatus.HASHING)
             _state.value = TransferRuntimeState(
@@ -194,15 +195,15 @@ class UploadEngine(
                 currentFileName = task.fileName,
                 currentReceivedBytes = 0L,
                 currentTotalBytes = task.size,
+                speedBytesPerSec = 0L,
                 statusText = "正在校验指纹：${task.fileName}"
             )
-            onProgressNotification("校验中", task.fileName, 0, 0)
+            onProgressNotification("校验指纹", task.fileName, 0, 0)
             computeSha256(uri).also { hash ->
                 taskDao.updateHash(task.id, hash, TaskStatus.UPLOADING)
             }
         }
 
-        // 2. Resume existing session or init new upload (with failover retries)
         var uploadId: String? = null
         var receivedBytes = 0L
         var chunkSize = info.chunkSizeBytes.coerceIn(256 * 1024, 4 * 1024 * 1024)
@@ -260,9 +261,12 @@ class UploadEngine(
             }
         }
 
-        // 3. Stream chunks with explicit Content-Length and 409 / network failover recovery
         val buffer = ByteArray(chunkSize)
         var offset = receivedBytes
+        var windowBytes = 0L
+        var windowStart = SystemClock.elapsedRealtime()
+        var lastUiEmit = windowStart
+        var currentSpeed = 0L
 
         while (offset < task.size) {
             if (cancelRequested) {
@@ -277,8 +281,41 @@ class UploadEngine(
                 throw IOException("读取本地文件失败（文件可能已被删除）")
             }
 
+            var liveSentInChunk = 0L
+            val chunkBaseOffset = offset
             val (updatedInfo, chunkRes) = withFailover(info) { curInfo ->
-                apiClient.uploadChunk(curInfo.endpoint, uploadId, offset, buffer, bytesRead)
+                liveSentInChunk = 0L
+                apiClient.uploadChunk(
+                    endpoint = curInfo.endpoint,
+                    uploadId = uploadId,
+                    offset = chunkBaseOffset,
+                    bytes = buffer,
+                    length = bytesRead
+                ) { delta ->
+                    liveSentInChunk += delta
+                    windowBytes += delta
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastUiEmit >= 300L) {
+                        val elapsed = (now - windowStart).coerceAtLeast(1L)
+                        currentSpeed = (windowBytes * 1000L) / elapsed
+                        if (elapsed >= 2000L) {
+                            windowStart = now
+                            windowBytes = 0L
+                        }
+                        lastUiEmit = now
+                        val liveTotal = (chunkBaseOffset + liveSentInChunk).coerceAtMost(task.size)
+                        val pct = if (task.size > 0L) ((liveTotal * 100) / task.size).toInt().coerceIn(0, 100) else 100
+                        _state.value = TransferRuntimeState(
+                            isRunning = true,
+                            activeEndpointLabel = endpointLabel,
+                            currentFileName = task.fileName,
+                            currentReceivedBytes = liveTotal,
+                            currentTotalBytes = task.size,
+                            speedBytesPerSec = currentSpeed,
+                            statusText = "上传中 ($pct%)：${task.fileName}"
+                        )
+                    }
+                }
             }
             info = updatedInfo
             when (chunkRes) {
@@ -292,9 +329,10 @@ class UploadEngine(
                         currentFileName = task.fileName,
                         currentReceivedBytes = offset,
                         currentTotalBytes = task.size,
+                        speedBytesPerSec = currentSpeed,
                         statusText = "上传中 ($pct%)：${task.fileName}"
                     )
-                    onProgressNotification("正在备份到 ${info.pcName}", "${task.fileName} ($pct%)", pct, 100)
+                    onProgressNotification("正在传输到 ${info.pcName}", "${task.fileName} ($pct%)", pct, 100)
                 }
                 is ChunkResult.OffsetMismatch -> {
                     offset = chunkRes.receivedBytes.coerceIn(0L, task.size)
@@ -303,7 +341,6 @@ class UploadEngine(
             }
         }
 
-        // 4. Complete upload (idempotent on PC side, safe to retry on network drop)
         val (updatedInfo, completeRes) = withFailover(info) { curInfo ->
             apiClient.completeUpload(curInfo.endpoint, uploadId)
         }
@@ -353,7 +390,7 @@ class UploadEngine(
         sha256: String,
         relativePath: String
     ) {
-        if (task.category == MediaCategory.SHARED) return
+        if (task.category == MediaCategory.SHARED || task.mediaKey.startsWith("manual:")) return
         syncedDao.upsert(
             SyncedMediaEntity(
                 pcId = info.pcId,
@@ -371,7 +408,6 @@ class UploadEngine(
     }
 
     fun cleanupSharedCacheIfNeeded(task: TransferTaskEntity) {
-        if (task.category != MediaCategory.SHARED) return
         val uri = Uri.parse(task.contentUri)
         if (uri.scheme == "file") {
             val file = uri.path?.let { File(it) } ?: return

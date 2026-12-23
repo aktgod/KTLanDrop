@@ -32,6 +32,8 @@ namespace KTLanDrop
         private Button _btnSettings;
         private Label _lblQrTip;
         private Button _btnNetMode;
+        private readonly Timer _phoneTimer = new Timer { Interval = 5000 };
+        private Action _refreshPhoneLink;
         private bool _useTailscaleUrl;
         private TextBox _txtUrl;
         private PictureBox _picQr;
@@ -287,6 +289,7 @@ namespace KTLanDrop
             leftCol.Controls.Add(qrCard);
             leftCol.Controls.Add(quickCard);
             leftCol.Controls.Add(dirCard);
+            InitializePhoneRow(qrCard, quickCard, dirCard);
 
             // Right column: Chat box
             Panel rightCard = new Panel { Dock = DockStyle.Fill, BackColor = CardBg, Padding = new Padding(1) };
@@ -695,6 +698,65 @@ namespace KTLanDrop
             }
         }
 
+        private void InitializePhoneRow(Panel qrCard, Panel quickCard, Panel dirCard)
+        {
+            var row = new Panel { Location = new Point(14, 246), Size = new Size(340, 34), Visible = false };
+            var name = new Label
+            {
+                Size = new Size(222, 28), TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true, UseMnemonic = false, ForeColor = StatusGreen
+            };
+            var browse = CreateFlatButton("浏览手机文件", SoftSlate, PrimaryBlue);
+            browse.SetBounds(228, 0, 112, 28);
+            browse.Click += BrowsePhone;
+            row.Controls.AddRange(new Control[] { name, browse });
+            qrCard.Controls.Add(row);
+
+            // Visible also reflects the tray-hidden form, so track expansion separately.
+            bool expanded = false;
+            _refreshPhoneLink = () =>
+            {
+                string phoneName = null, url;
+                bool active = _server != null && _server.TryGetActivePhoneLink(out phoneName, out url);
+                name.Text = active ? "● " + phoneName : "";
+                if (active == expanded) return;
+                expanded = active;
+                int delta = active ? row.Height : -row.Height;
+                qrCard.Height += delta;
+                quickCard.Top += delta;
+                dirCard.Top += delta;
+                row.Visible = active;
+                qrCard.Invalidate();
+            };
+            _phoneTimer.Tick += (s, e) => _refreshPhoneLink();
+        }
+
+        private void PhoneLinkChanged()
+        {
+            if (!IsHandleCreated || IsDisposed || Disposing) return;
+            try { BeginInvoke(_refreshPhoneLink); }
+            catch (InvalidOperationException) { } // Window closed during notification.
+        }
+
+        private void BrowsePhone(object sender, EventArgs e)
+        {
+            string name, url;
+            if (_server == null || !_server.TryGetActivePhoneLink(out name, out url))
+            {
+                _refreshPhoneLink();
+                MessageBox.Show(this, "手机共享已关闭或超时", "KTLanDrop");
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                MessageBox.Show(this, "无法打开浏览器，请检查默认浏览器设置。", "KTLanDrop");
+            }
+        }
+
         private void StartServer(bool autoFallbackPort)
         {
             if (!Directory.Exists(_shareDir)) _shareDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -708,6 +770,7 @@ namespace KTLanDrop
                 {
                     var srv = new HttpServer(_shareDir, _receiveDir, tryPort);
                     srv.OnMessageAdded += AddMessageCard;
+                    srv.OnPhoneLinkChanged += PhoneLinkChanged;
                     srv.OnFileReceived += path =>
                     {
                         if (InvokeRequired) BeginInvoke(new Action(() => _lblReceiveLog.Text = "收到新文件：" + Path.GetFileName(path)));
@@ -718,6 +781,7 @@ namespace KTLanDrop
                     }
                     srv.Start();
                     _server = srv;
+                    _phoneTimer.Start();
                     _port = tryPort;
                     if (_numPort != null) _numPort.Value = _port;
                     _lblStatus.Text = "● 运行中 (端口 " + _port + ")";
@@ -757,7 +821,14 @@ namespace KTLanDrop
 
         private void StopServer()
         {
-            if (_server != null) { _server.Stop(); _server = null; }
+            _phoneTimer.Stop();
+            if (_server != null)
+            {
+                _server.OnPhoneLinkChanged -= PhoneLinkChanged;
+                _server.Stop();
+                _server = null;
+            }
+            _refreshPhoneLink();
             _lblStatus.Text = "● 已停止";
             _lblStatus.ForeColor = TextMuted;
             _lblPortWarn.Visible = false;
@@ -932,6 +1003,7 @@ namespace KTLanDrop
             }
             SaveSettings();
             StopServer();
+            _phoneTimer.Dispose();
             base.OnFormClosing(e);
         }
 

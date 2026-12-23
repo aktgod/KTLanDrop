@@ -3,17 +3,24 @@ package com.ktlandrop.companion.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -27,21 +34,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ktlandrop.companion.data.db.MediaCategory
 import com.ktlandrop.companion.data.db.TaskStatus
 import com.ktlandrop.companion.data.db.TransferTaskEntity
 
 @Composable
 fun QueueScreen(
     tasks: List<TransferTaskEntity>,
+    speedBytesPerSec: Long,
+    onRetryAll: () -> Unit,
     onRetryTask: (TransferTaskEntity) -> Unit,
     onDeleteTask: (TransferTaskEntity) -> Unit,
     onClearFinished: () -> Unit
 ) {
+    val hasFailedOrPaused = tasks.any { it.status == TaskStatus.FAILED || it.status == TaskStatus.PAUSED }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -50,8 +62,15 @@ fun QueueScreen(
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            TextButton(onClick = onClearFinished) {
-                Text("清理已完成")
+            Row {
+                if (hasFailedOrPaused) {
+                    TextButton(onClick = onRetryAll) {
+                        Text("全部重试")
+                    }
+                }
+                TextButton(onClick = onClearFinished) {
+                    Text("清理已完成")
+                }
             }
         }
 
@@ -69,15 +88,13 @@ fun QueueScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                    horizontal = 16.dp,
-                    vertical = 8.dp
-                ),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(tasks, key = { it.id }) { task ->
                     TaskRowCard(
                         task = task,
+                        liveSpeed = if (task.status == TaskStatus.UPLOADING) speedBytesPerSec else 0L,
                         onRetry = { onRetryTask(task) },
                         onDelete = { onDeleteTask(task) }
                     )
@@ -90,15 +107,32 @@ fun QueueScreen(
 @Composable
 private fun TaskRowCard(
     task: TransferTaskEntity,
+    liveSpeed: Long,
     onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    val icon = when (task.category) {
+        MediaCategory.PHOTO -> Icons.Rounded.Image
+        MediaCategory.VIDEO -> Icons.Rounded.Videocam
+        MediaCategory.MUSIC -> Icons.Rounded.AudioFile
+        else -> Icons.Rounded.InsertDriveFile
+    }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = task.fileName,
@@ -107,8 +141,9 @@ private fun TaskRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val speedSuffix = if (liveSpeed > 0L) " · ${formatBytes(liveSpeed)}/s" else ""
                     Text(
-                        text = "${statusLabel(task.status)} · ${formatBytes(task.size)}",
+                        text = "${statusLabel(task.status)} · ${formatBytes(task.size)}$speedSuffix",
                         style = MaterialTheme.typography.bodySmall,
                         color = when (task.status) {
                             TaskStatus.FAILED -> MaterialTheme.colorScheme.error
@@ -165,7 +200,7 @@ private fun TaskRowCard(
 private fun statusLabel(status: String): String = when (status) {
     TaskStatus.QUEUED -> "等待中"
     TaskStatus.HASHING -> "校验指纹"
-    TaskStatus.UPLOADING -> "分片上传中"
+    TaskStatus.UPLOADING -> "上传中"
     TaskStatus.COMPLETED -> "已完成"
     TaskStatus.DUPLICATE -> "秒传（已去重）"
     TaskStatus.PAUSED -> "已暂停"

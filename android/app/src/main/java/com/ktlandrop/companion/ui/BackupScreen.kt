@@ -1,5 +1,7 @@
 package com.ktlandrop.companion.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,36 +10,53 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ktlandrop.companion.data.CompanionSettings
+import com.ktlandrop.companion.phoneshare.PhoneShareState
 import com.ktlandrop.companion.scanner.ScanSummary
 import com.ktlandrop.companion.transfer.TransferRuntimeState
 
@@ -48,60 +67,76 @@ fun BackupScreen(
     scanSummary: ScanSummary,
     isScanning: Boolean,
     transferState: TransferRuntimeState,
+    phoneShareState: PhoneShareState,
     hasMediaPermissions: Boolean,
     onRequestPermissions: () -> Unit,
     onProbeConnection: () -> Unit,
+    onPickPhotosVideos: () -> Unit,
+    onPickMusic: () -> Unit,
+    onPickAnyFiles: () -> Unit,
+    onTogglePhoneShare: () -> Unit,
+    onToggleAlbumFilter: (Boolean) -> Unit,
+    onToggleAlbumKey: (String) -> Unit,
     onScanOnly: () -> Unit,
     onStartBackup: () -> Unit,
     onPauseTransfer: () -> Unit,
     onResumeTransfer: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    var showAlbums by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (!hasMediaPermissions) {
             Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer
-                ),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Rounded.Security,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onErrorContainer
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "需要媒体与通知权限",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                "授予媒体与通知权限",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                "授权后可使用相册备份与电脑浏览手机文件",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "授予照片、视频、音乐与通知权限后，才能扫描相册并在后台断点备份到电脑。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.width(8.dp))
                     Button(onClick = onRequestPermissions) {
-                        Text("一键授权")
+                        Text("授权")
                     }
                 }
             }
         }
 
-        // Connection status card
-        Card(modifier = Modifier.fillMaxWidth()) {
+        // 1. Hero connection card
+        ElevatedCard(
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 val connected = probeState.info != null
                 Row(
@@ -109,213 +144,420 @@ fun BackupScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = if (connected) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
-                            contentDescription = null,
-                            tint = if (connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = when {
-                                    probeState.probing -> "正在探测电脑连接..."
-                                    probeState.info != null -> {
-                                        val via = if (probeState.info.isTailscale) "Tailscale" else "局域网"
-                                        "${probeState.info.pcName} ($via)"
-                                    }
-                                    settings.lastPcName.isNotBlank() -> "${settings.lastPcName}（未探测）"
-                                    else -> "未连接电脑"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (connected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (connected) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                                contentDescription = null,
+                                tint = if (connected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp)
                             )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = when {
+                                        probeState.probing -> "正在连接电脑..."
+                                        probeState.info != null -> probeState.info.pcName
+                                        settings.lastPcName.isNotBlank() -> settings.lastPcName
+                                        else -> "未配置电脑"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (probeState.info != null) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Text(
+                                            text = if (probeState.info.isTailscale) "Tailscale" else "局域网",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = when {
-                                    probeState.info != null ->
-                                        "接收目录：${probeState.info.receiveRootName.ifBlank { "未配置" }}"
+                                    probeState.info != null -> "接收目录：${probeState.info.receiveRootName.ifBlank { "未配置" }}"
                                     probeState.error != null -> probeState.error
-                                    settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank() ->
-                                        "请先在设置中填写电脑 IP:端口"
-                                    else -> "点击右侧按钮测试连接"
+                                    settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank() -> "点击右侧去填写电脑 IP:端口"
+                                    else -> "点击右侧刷新测试连接"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (probeState.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (probeState.error != null) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    OutlinedButton(onClick = {
+                    IconButton(onClick = {
                         if (settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank()) {
                             onOpenSettings()
                         } else {
                             onProbeConnection()
                         }
                     }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank()) "去设置" else "探测")
+                        Icon(Icons.Rounded.Refresh, contentDescription = "探测连接")
+                    }
+                }
+
+                // Active transfer live bar inside hero card
+                if (transferState.isRunning || transferState.lastError != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = transferState.statusText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (transferState.isRunning && transferState.speedBytesPerSec > 0L) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "${formatBytes(transferState.speedBytesPerSec)}/s",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                            if (transferState.isRunning) {
+                                Spacer(Modifier.height(6.dp))
+                                if (transferState.currentTotalBytes > 0L) {
+                                    val progress = (transferState.currentReceivedBytes.toFloat() /
+                                        transferState.currentTotalBytes.toFloat()).coerceIn(0f, 1f)
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = "${formatBytes(transferState.currentReceivedBytes)} / ${formatBytes(transferState.currentTotalBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                            transferState.lastError?.let { err ->
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Active transfer progress card
-        if (transferState.isRunning || transferState.lastError != null) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = transferState.statusText,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+        // 2. Quick Manual Upload Section
+        Text(
+            "选择文件发送到电脑",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            QuickPickCard(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.PermMedia,
+                title = "照片 / 视频",
+                subtitle = "相册多选",
+                tint = Color(0xFF2563EB),
+                onClick = onPickPhotosVideos
+            )
+            QuickPickCard(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.AudioFile,
+                title = "音乐",
+                subtitle = "归档 Music",
+                tint = Color(0xFF059669),
+                onClick = onPickMusic
+            )
+            QuickPickCard(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.InsertDriveFile,
+                title = "任意文件",
+                subtitle = "文档/压缩包",
+                tint = Color(0xFFD97706),
+                onClick = onPickAnyFiles
+            )
+        }
+
+        // 3. Phone Reverse Share Card (PC -> Phone browsing)
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (phoneShareState.isActive)
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                "允许电脑浏览手机文件",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (phoneShareState.isActive) {
+                                    val min = phoneShareState.idleRemainingSec / 60
+                                    val sec = phoneShareState.idleRemainingSec % 60
+                                    "只读共享中 · 空闲 %02d:%02d 后自动关闭".format(min, sec)
+                                } else {
+                                    "按需开启，电脑主界面一键在浏览器浏览下载"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = phoneShareState.isActive,
+                        onCheckedChange = { onTogglePhoneShare() }
                     )
-                    if (transferState.activeEndpointLabel.isNotBlank()) {
+                }
+                if (phoneShareState.isActive || phoneShareState.error != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = phoneShareState.error ?: phoneShareState.statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (phoneShareState.error != null) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        // 4. Incremental Album Backup Section
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
                         Text(
-                            text = "通道：${transferState.activeEndpointLabel}",
+                            "相册增量备份",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "待同步：照片 ${scanSummary.pendingPhotos} · 视频 ${scanSummary.pendingVideos} · 音乐 ${scanSummary.pendingMusic}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    if (transferState.isRunning) {
-                        if (transferState.currentTotalBytes > 0L) {
-                            val progress = (transferState.currentReceivedBytes.toFloat() /
-                                transferState.currentTotalBytes.toFloat()).coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "${formatBytes(transferState.currentReceivedBytes)} / ${formatBytes(transferState.currentTotalBytes)}",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
+                    TextButton(onClick = { showAlbums = !showAlbums }) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (showAlbums) "收起相册" else "按相册筛选")
                     }
-                    transferState.lastError?.let { err ->
-                        Spacer(Modifier.height(6.dp))
+                }
+
+                if (showAlbums) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
+                            "仅备份勾选的相册（已选 ${settings.selectedAlbumKeys.size} 个）",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Switch(
+                            checked = settings.useAlbumFilter,
+                            onCheckedChange = onToggleAlbumFilter
                         )
                     }
+                    if (scanSummary.albums.isEmpty()) {
+                        Text(
+                            "暂无相册，请先点击「重新扫描」",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            scanSummary.albums.take(16).forEach { album ->
+                                val checked = !settings.useAlbumFilter || settings.selectedAlbumKeys.contains(album.albumKey)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleAlbumKey(album.albumKey) }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { onToggleAlbumKey(album.albumKey) }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            album.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (album.relativePath.isNotBlank()) {
+                                            Text(
+                                                album.relativePath,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "待传 ${album.pendingCount}/${album.totalCount}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onStartBackup,
+                        enabled = !isScanning,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (isScanning) "扫描中..."
+                            else if (settings.useAlbumFilter) "备份所选相册"
+                            else "开始增量备份"
+                        )
+                    }
+
+                    if (transferState.isRunning) {
+                        FilledTonalButton(onClick = onPauseTransfer) {
+                            Icon(Icons.Rounded.Pause, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("暂停")
+                        }
+                    } else {
+                        FilledTonalButton(onClick = onResumeTransfer) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("继续")
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onScanOnly,
+                    enabled = !isScanning,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("重新扫描相册待同步数量")
                 }
             }
         }
 
-        // Media category summary cards
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            CategoryStatCard(
-                modifier = Modifier.weight(1f),
-                icon = Icons.Rounded.PhotoLibrary,
-                title = "照片",
-                pending = scanSummary.pendingPhotos,
-                total = scanSummary.totalPhotos,
-                enabled = settings.syncPhotos
-            )
-            CategoryStatCard(
-                modifier = Modifier.weight(1f),
-                icon = Icons.Rounded.VideoLibrary,
-                title = "视频",
-                pending = scanSummary.pendingVideos,
-                total = scanSummary.totalVideos,
-                enabled = settings.syncVideos
-            )
-            CategoryStatCard(
-                modifier = Modifier.weight(1f),
-                icon = Icons.Rounded.MusicNote,
-                title = "音乐",
-                pending = scanSummary.pendingMusic,
-                total = scanSummary.totalMusic,
-                enabled = settings.syncMusic
-            )
-        }
-
-        // Primary actions
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onStartBackup,
-                enabled = !isScanning,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Rounded.CloudUpload, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(if (isScanning) "扫描中..." else "一键增量备份")
-            }
-
-            if (transferState.isRunning) {
-                FilledTonalButton(onClick = onPauseTransfer) {
-                    Icon(Icons.Rounded.Pause, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("暂停")
-                }
-            } else {
-                FilledTonalButton(onClick = onResumeTransfer) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("继续队列")
-                }
-            }
-        }
-
-        OutlinedButton(
-            onClick = onScanOnly,
-            enabled = !isScanning,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null)
-            Spacer(Modifier.width(6.dp))
-            Text("仅扫描待同步数量")
-        }
-
-        Text(
-            text = "提示：归档路径固定为 Photos/YYYY-MM、Videos/YYYY-MM、Music、Shared；相同 SHA-256 文件在电脑端自动秒传去重。也可以在相册或微信中点「分享 → 发送到电脑 (KTLanDrop)」。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Spacer(Modifier.height(12.dp))
     }
 }
 
 @Composable
-private fun CategoryStatCard(
+private fun QuickPickCard(
     modifier: Modifier,
     icon: ImageVector,
     title: String,
-    pending: Int,
-    total: Int,
-    enabled: Boolean
+    subtitle: String,
+    tint: Color,
+    onClick: () -> Unit
 ) {
-    Card(modifier = modifier) {
-        Column(modifier = Modifier.padding(12.dp)) {
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = tint.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.25f))
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 14.dp, horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                tint = tint,
+                modifier = Modifier.size(28.dp)
             )
             Spacer(Modifier.height(6.dp))
-            Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
             Text(
-                text = if (!enabled) "已关闭" else "待传 $pending",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
             Text(
-                text = "共 $total 项",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
             )
         }
     }

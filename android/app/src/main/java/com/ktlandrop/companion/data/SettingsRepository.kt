@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -30,7 +31,9 @@ data class CompanionSettings(
     val lastPcId: String = "",
     val lastPcName: String = "",
     val lastLibraryId: String = "",
-    val lastReceiveRootName: String = ""
+    val lastReceiveRootName: String = "",
+    val useAlbumFilter: Boolean = false,
+    val selectedAlbumKeys: Set<String> = emptySet()
 )
 
 class SettingsRepository(private val context: Context) {
@@ -47,6 +50,8 @@ class SettingsRepository(private val context: Context) {
         val LAST_PC_NAME = stringPreferencesKey("last_pc_name")
         val LAST_LIBRARY_ID = stringPreferencesKey("last_library_id")
         val LAST_RECEIVE_ROOT_NAME = stringPreferencesKey("last_receive_root_name")
+        val USE_ALBUM_FILTER = booleanPreferencesKey("use_album_filter")
+        val SELECTED_ALBUM_KEYS = stringSetPreferencesKey("selected_album_keys")
     }
 
     val settingsFlow: Flow<CompanionSettings> = context.dataStore.data.map { prefs ->
@@ -64,7 +69,9 @@ class SettingsRepository(private val context: Context) {
             lastPcId = prefs[Keys.LAST_PC_ID].orEmpty(),
             lastPcName = prefs[Keys.LAST_PC_NAME].orEmpty(),
             lastLibraryId = prefs[Keys.LAST_LIBRARY_ID].orEmpty(),
-            lastReceiveRootName = prefs[Keys.LAST_RECEIVE_ROOT_NAME].orEmpty()
+            lastReceiveRootName = prefs[Keys.LAST_RECEIVE_ROOT_NAME].orEmpty(),
+            useAlbumFilter = prefs[Keys.USE_ALBUM_FILTER] ?: false,
+            selectedAlbumKeys = prefs[Keys.SELECTED_ALBUM_KEYS] ?: emptySet()
         )
     }
 
@@ -103,6 +110,13 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.LAST_PC_NAME] = pcName
             prefs[Keys.LAST_LIBRARY_ID] = libraryId
             prefs[Keys.LAST_RECEIVE_ROOT_NAME] = receiveRootName
+        }
+    }
+
+    suspend fun updateAlbumSelection(useFilter: Boolean, selectedKeys: Set<String>) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.USE_ALBUM_FILTER] = useFilter
+            prefs[Keys.SELECTED_ALBUM_KEYS] = selectedKeys
         }
     }
 

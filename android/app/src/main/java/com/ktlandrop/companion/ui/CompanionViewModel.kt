@@ -1,27 +1,51 @@
 package com.ktlandrop.companion.ui
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ktlandrop.companion.KTLanDropApp
 import com.ktlandrop.companion.data.CompanionSettings
 import com.ktlandrop.companion.data.ConnectionMode
+import com.ktlandrop.companion.data.db.MediaCategory
 import com.ktlandrop.companion.data.db.TaskStatus
 import com.ktlandrop.companion.data.db.TransferTaskEntity
 import com.ktlandrop.companion.network.CompanionInfo
+import com.ktlandrop.companion.network.PcFileItem
+import com.ktlandrop.companion.network.PcQuickShareItem
+import com.ktlandrop.companion.phoneshare.PhoneShareController
+import com.ktlandrop.companion.phoneshare.PhoneShareState
 import com.ktlandrop.companion.scanner.ScanSummary
+import com.ktlandrop.companion.transfer.PcDownloadState
 import com.ktlandrop.companion.transfer.TransferRuntimeState
 import com.ktlandrop.companion.transfer.TransferScheduler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 
 data class ConnectionProbeState(
     val probing: Boolean = false,
     val info: CompanionInfo? = null,
+    val error: String? = null
+)
+
+data class PcBrowserState(
+    val loading: Boolean = false,
+    val showingQuickShares: Boolean = false,
+    val currentDir: String = "",
+    val files: List<PcFileItem> = emptyList(),
+    val quickShares: List<PcQuickShareItem> = emptyList(),
+    val activeEndpoint: String = "",
     val error: String? = null
 )
 
@@ -39,6 +63,8 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val transferState: StateFlow<TransferRuntimeState> = app.uploadEngine.state
+    val downloadState: StateFlow<PcDownloadState> = app.pcDownloadManager.state
+    val phoneShareState: StateFlow<PhoneShareState> = PhoneShareController.state
 
     private val _probeState = MutableStateFlow(ConnectionProbeState())
     val probeState: StateFlow<ConnectionProbeState> = _probeState.asStateFlow()
@@ -48,6 +74,9 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _pcBrowserState = MutableStateFlow(PcBrowserState())
+    val pcBrowserState: StateFlow<PcBrowserState> = _pcBrowserState.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -95,7 +124,9 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     includePhotos = cur.syncPhotos,
                     includeVideos = cur.syncVideos,
                     includeMusic = cur.syncMusic,
-                    syncedMap = syncedMap
+                    syncedMap = syncedMap,
+                    useAlbumFilter = cur.useAlbumFilter,
+                    selectedAlbumKeys = cur.selectedAlbumKeys
                 )
                 _scanSummary.value = summary
             } catch (t: Throwable) {
@@ -106,10 +137,27 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun scanAndStartBackup() {
+    fun toggleAlbumFilter(enabled: Boolean) {
         viewModelScope.launch {
-            if (_isScanning.value) return@launch
-            _isScanning.value = true
+            val cur = settingsRepo.current()
+            settingsRepo.updateAlbumSelection(enabled, cur.selectedAlbumKeys)
+            scanLibrary()
+        }
+    }
+
+    fun toggleAlbumKey(albumKey: String) {
+        viewModelScope.launch {
+            val cur = settingsRepo.current()
+            val updated = cur.selectedAlbumKeys.toMutableSet()
+            if (updated.contains(albumKey)) updated.remove(albumKey) else updated.add(albumKey)
+            settingsRepo.updateAlbumSelection(true, updated)
+            scanLibrary()
+        }
+    }
+
+    fun enqueueManualUris(uris: List<Uri>, forcedCategory: String?) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
             try {
                 val cur = settingsRepo.current()
                 val info = app.apiClient.resolveEndpoint(cur)
@@ -117,12 +165,107 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     _toastMessage.value = "电脑端未配置接收目录"
                     return@launch
                 }
-                settingsRepo.updateLastPcInfo(
-                    pcId = info.pcId,
-                    pcName = info.pcName,
-                    libraryId = info.libraryId,
-                    receiveRootName = info.receiveRootName
-                )
+                settingsRepo.updateLastPcInfo(info.pcId, info.pcName, info.libraryId, info.receiveRootName)
+                _probeState.value = ConnectionProbeState(probing = false, info = info)
+
+                var added = 0
+                var totalBytes = 0L
+                withContext(Dispatchers.IO) {
+                    val inboxDir = File(app.cacheDir, "shared_inbox").apply { mkdirs() }
+                    for (uri in uris) {
+                        val (displayName, size) = queryNameAndSize(uri)
+                        val safeName = sanitizeName(displayName ?: "file_${System.currentTimeMillis()}.bin")
+                        val mime = app.contentResolver.getType(uri).orEmpty()
+                        val category = forcedCategory ?: when {
+                            mime.startsWith("image/") -> MediaCategory.PHOTO
+                            mime.startsWith("video/") -> MediaCategory.VIDEO
+                            mime.startsWith("audio/") -> MediaCategory.MUSIC
+                            else -> MediaCategory.SHARED
+                        }
+
+                        // Try persistable permission; if unsupported (e.g. transient picker URI), copy to cache
+                        val persisted = runCatching {
+                            app.contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                            true
+                        }.getOrDefault(false)
+
+                        val finalUriStr: String
+                        val finalSize: Long
+                        if (persisted && size >= 0L) {
+                            finalUriStr = uri.toString()
+                            finalSize = size
+                        } else {
+                            val cacheFile = File(inboxDir, "${UUID.randomUUID()}_$safeName")
+                            val ok = runCatching {
+                                app.contentResolver.openInputStream(uri)?.use { input ->
+                                    FileOutputStream(cacheFile).use { output ->
+                                        input.copyTo(output, 128 * 1024)
+                                    }
+                                } ?: return@runCatching false
+                                true
+                            }.getOrDefault(false)
+                            if (!ok || !cacheFile.exists()) {
+                                runCatching { cacheFile.delete() }
+                                continue
+                            }
+                            finalUriStr = Uri.fromFile(cacheFile).toString()
+                            finalSize = cacheFile.length()
+                        }
+
+                        taskDao.upsert(
+                            TransferTaskEntity(
+                                mediaKey = "manual:${UUID.randomUUID()}",
+                                contentUri = finalUriStr,
+                                fileName = safeName,
+                                category = category,
+                                size = finalSize,
+                                takenAtMs = System.currentTimeMillis(),
+                                generationModified = 0L,
+                                targetPcId = info.pcId,
+                                targetLibraryId = info.libraryId,
+                                status = TaskStatus.QUEUED
+                            )
+                        )
+                        added++
+                        totalBytes += finalSize
+                    }
+                }
+
+                if (added > 0) {
+                    val scheduled = TransferScheduler.start(app, cur.wifiOnly, totalBytes)
+                    _toastMessage.value = if (scheduled) {
+                        "已加入 $added 个精选文件开始上传"
+                    } else {
+                        "已加入 $added 个文件，请点击「继续队列」开始上传"
+                    }
+                } else {
+                    _toastMessage.value = "未能读取所选文件"
+                }
+            } catch (t: Throwable) {
+                _toastMessage.value = t.message ?: "加入上传失败"
+            }
+        }
+    }
+
+    fun scanAndStartBackup() {
+        viewModelScope.launch {
+            if (_isScanning.value) return@launch
+            _isScanning.value = true
+            try {
+                val cur = settingsRepo.current()
+                if (cur.useAlbumFilter && cur.selectedAlbumKeys.isEmpty()) {
+                    _toastMessage.value = "请先勾选至少一个相册，或关闭相册筛选"
+                    return@launch
+                }
+                val info = app.apiClient.resolveEndpoint(cur)
+                if (!info.receiveConfigured || info.libraryId.isBlank()) {
+                    _toastMessage.value = "电脑端未配置接收目录"
+                    return@launch
+                }
+                settingsRepo.updateLastPcInfo(info.pcId, info.pcName, info.libraryId, info.receiveRootName)
                 _probeState.value = ConnectionProbeState(probing = false, info = info)
 
                 val syncedMap = syncedDao.listForLibrary(info.pcId, info.libraryId).associateBy { it.mediaKey }
@@ -130,7 +273,9 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     includePhotos = cur.syncPhotos,
                     includeVideos = cur.syncVideos,
                     includeMusic = cur.syncMusic,
-                    syncedMap = syncedMap
+                    syncedMap = syncedMap,
+                    useAlbumFilter = cur.useAlbumFilter,
+                    selectedAlbumKeys = cur.selectedAlbumKeys
                 )
                 _scanSummary.value = summary
 
@@ -146,6 +291,12 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     ) {
                         continue
                     }
+                    val sameContentAndTarget = existing != null &&
+                        existing.size == item.size &&
+                        existing.generationModified == item.generationModified &&
+                        existing.targetPcId == info.pcId &&
+                        existing.targetLibraryId == info.libraryId
+
                     taskDao.upsert(
                         TransferTaskEntity(
                             id = existing?.id ?: 0L,
@@ -157,10 +308,10 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                             takenAtMs = item.takenAtMs,
                             generationModified = item.generationModified,
                             sha256 = if (existing?.size == item.size && existing.generationModified == item.generationModified) existing.sha256 else null,
-                            uploadId = if (existing?.size == item.size && existing.generationModified == item.generationModified && existing.targetPcId == info.pcId && existing.targetLibraryId == info.libraryId) existing.uploadId else null,
+                            uploadId = if (sameContentAndTarget) existing.uploadId else null,
                             targetPcId = info.pcId,
                             targetLibraryId = info.libraryId,
-                            receivedBytes = if (existing?.size == item.size && existing.generationModified == item.generationModified && existing.targetPcId == info.pcId && existing.targetLibraryId == info.libraryId) existing.receivedBytes else 0L,
+                            receivedBytes = if (sameContentAndTarget) existing.receivedBytes else 0L,
                             status = TaskStatus.QUEUED,
                             errorMessage = null
                         )
@@ -171,12 +322,12 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
                 val activeCount = taskDao.countActive()
                 if (enqueued == 0 && activeCount == 0) {
-                    _toastMessage.value = "所有选中媒体已同步，无需重复备份"
+                    _toastMessage.value = "所选范围已全部同步，无需重复备份"
                 } else {
                     val scheduled = TransferScheduler.start(app, cur.wifiOnly, estimatedBytes)
                     _toastMessage.value = when {
-                        !scheduled -> "已入队 $enqueued 个文件，但后台任务调度失败，请保持在前台点击「继续队列」"
-                        enqueued == 0 -> "已有 $activeCount 个任务在传输队列中，已触发继续传输"
+                        !scheduled -> "已入队 $enqueued 个文件，请保持前台点击「继续队列」"
+                        enqueued == 0 -> "已有 $activeCount 个任务在队列中，已继续传输"
                         else -> "已将 $enqueued 个待同步文件加入后台传输"
                     }
                 }
@@ -186,6 +337,117 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
             } finally {
                 _isScanning.value = false
             }
+        }
+    }
+
+    fun loadPcDirectory(dir: String = "") {
+        viewModelScope.launch {
+            _pcBrowserState.value = _pcBrowserState.value.copy(
+                loading = true,
+                showingQuickShares = false,
+                error = null
+            )
+            try {
+                val cur = settingsRepo.current()
+                val info = app.apiClient.resolveEndpoint(cur)
+                _probeState.value = ConnectionProbeState(probing = false, info = info)
+                val res = app.apiClient.listPcFiles(info.endpoint, dir)
+                _pcBrowserState.value = _pcBrowserState.value.copy(
+                    loading = false,
+                    showingQuickShares = false,
+                    currentDir = res.dir,
+                    files = res.items,
+                    activeEndpoint = info.endpoint,
+                    error = null
+                )
+            } catch (t: Throwable) {
+                _pcBrowserState.value = _pcBrowserState.value.copy(
+                    loading = false,
+                    error = t.message ?: "读取电脑目录失败"
+                )
+            }
+        }
+    }
+
+    fun loadPcQuickShares() {
+        viewModelScope.launch {
+            _pcBrowserState.value = _pcBrowserState.value.copy(
+                loading = true,
+                showingQuickShares = true,
+                error = null
+            )
+            try {
+                val cur = settingsRepo.current()
+                val info = app.apiClient.resolveEndpoint(cur)
+                _probeState.value = ConnectionProbeState(probing = false, info = info)
+                val items = app.apiClient.listPcQuickShares(info.endpoint)
+                _pcBrowserState.value = _pcBrowserState.value.copy(
+                    loading = false,
+                    showingQuickShares = true,
+                    quickShares = items,
+                    activeEndpoint = info.endpoint,
+                    error = null
+                )
+            } catch (t: Throwable) {
+                _pcBrowserState.value = _pcBrowserState.value.copy(
+                    loading = false,
+                    error = t.message ?: "读取快捷分享失败"
+                )
+            }
+        }
+    }
+
+    fun downloadPcFile(item: PcFileItem) {
+        viewModelScope.launch {
+            val endpoint = _pcBrowserState.value.activeEndpoint.ifBlank {
+                runCatching { app.apiClient.resolveEndpoint(settingsRepo.current()).endpoint }.getOrDefault("")
+            }
+            if (endpoint.isBlank()) {
+                _toastMessage.value = "无法连接电脑"
+                return@launch
+            }
+            val result = app.pcDownloadManager.downloadToDownloads(
+                endpoint = endpoint,
+                key = item.path,
+                fileName = item.name,
+                expectedSize = item.size,
+                isQuickShare = false
+            )
+            _toastMessage.value = result.fold(
+                onSuccess = { "已下载至 $it" },
+                onFailure = { "下载失败：${it.message}" }
+            )
+        }
+    }
+
+    fun downloadPcQuickShare(item: PcQuickShareItem) {
+        viewModelScope.launch {
+            val endpoint = _pcBrowserState.value.activeEndpoint.ifBlank {
+                runCatching { app.apiClient.resolveEndpoint(settingsRepo.current()).endpoint }.getOrDefault("")
+            }
+            if (endpoint.isBlank()) {
+                _toastMessage.value = "无法连接电脑"
+                return@launch
+            }
+            val result = app.pcDownloadManager.downloadToDownloads(
+                endpoint = endpoint,
+                key = item.id,
+                fileName = item.name,
+                expectedSize = item.size,
+                isQuickShare = true
+            )
+            _toastMessage.value = result.fold(
+                onSuccess = { "已下载至 $it" },
+                onFailure = { "下载失败：${it.message}" }
+            )
+        }
+    }
+
+    fun togglePhoneShare() {
+        if (phoneShareState.value.isActive) {
+            PhoneShareController.stop(app)
+        } else {
+            PhoneShareController.start(app)
         }
     }
 
@@ -243,5 +505,28 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             settingsRepo.updateSyncOptions(photos, videos, music, wifiOnly)
         }
+    }
+
+    private fun queryNameAndSize(uri: Uri): Pair<String?, Long> {
+        return runCatching {
+            app.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (!c.moveToFirst()) return@use null to -1L
+                val name = c.getString(0)
+                val size = if (c.isNull(1)) -1L else c.getLong(1)
+                name to size
+            } ?: (null to -1L)
+        }.getOrDefault(null to -1L)
+    }
+
+    private fun sanitizeName(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trimEnd('.')
+        val bounded = if (cleaned.length > 120) cleaned.take(120) else cleaned
+        return bounded.ifBlank { "file.bin" }
     }
 }

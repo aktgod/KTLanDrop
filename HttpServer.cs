@@ -6,7 +6,9 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 
 namespace KTLanDrop
 {
@@ -53,6 +55,21 @@ namespace KTLanDrop
 
         public event Action<ChatMessage> OnMessageAdded;
         public event Action<string> OnFileReceived;
+        public event Action OnPhoneLinkChanged;
+
+        private const string PhoneLinkPath = "/api/companion/phone-link";
+        private const int PhoneLinkTtl = 60;
+
+        private sealed class PhoneLink
+        {
+            public string SessionId;
+            public string Name;
+            public string Url;
+            public readonly Stopwatch Age = Stopwatch.StartNew();
+        }
+
+        // Protected by _connectionLock together with server shutdown.
+        private PhoneLink _phoneLink;
 
         public HttpServer(string shareRoot, string receiveRoot, int port)
         {
@@ -81,6 +98,7 @@ namespace KTLanDrop
             lock (_connectionLock)
             {
                 _running = false;
+                _phoneLink = null;
                 if (_listener != null)
                 {
                     _listener.Stop();
@@ -249,10 +267,14 @@ namespace KTLanDrop
                 using (NetworkStream stream = client.GetStream())
                 {
                     Request request;
-                    try { request = ReadRequest(stream); }
+                    bool phoneRequest = false;
+                    try { request = ReadRequest(stream, out phoneRequest); }
                     catch (InvalidDataException)
                     {
-                        SendJsonError(stream, 400, "Bad Request", "Invalid request headers");
+                        if (phoneRequest)
+                            SendText(stream, 400, "Bad Request", JsonType,
+                                "{\"ok\":false,\"code\":\"invalid_request\",\"error\":\"Invalid request headers\"}");
+                        else SendJsonError(stream, 400, "Bad Request", "Invalid request headers");
                         return;
                     }
                     if (request == null) return;
@@ -272,8 +294,9 @@ namespace KTLanDrop
             }
         }
 
-        private static Request ReadRequest(NetworkStream stream)
+        private static Request ReadRequest(NetworkStream stream, out bool phoneRequest)
         {
+            phoneRequest = false;
             byte[] buffer = new byte[MaxHeaderBytes];
             Stopwatch elapsed = Stopwatch.StartNew();
             int count = 0;
@@ -291,14 +314,15 @@ namespace KTLanDrop
                 for (int i = Math.Max(previousCount - 3, 0); i + 3 < count; i++)
                 {
                     if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
-                        return ParseRequest(buffer, i, count);
+                        return ParseRequest(buffer, i, count, out phoneRequest);
                 }
             }
             throw new InvalidDataException("Request headers are too large.");
         }
 
-        private static Request ParseRequest(byte[] buffer, int headerLength, int count)
+        private static Request ParseRequest(byte[] buffer, int headerLength, int count, out bool phoneRequest)
         {
+            phoneRequest = false;
             string[] lines = Encoding.UTF8.GetString(buffer, 0, headerLength)
                 .Split(new[] { "\r\n" }, StringSplitOptions.None);
             string[] parts = lines[0].Split(' ');
@@ -311,6 +335,8 @@ namespace KTLanDrop
                 Method = parts[0].ToUpperInvariant(), Target = parts[1],
                 Buffer = buffer, BodyStart = headerLength + 4, BufferedLength = count
             };
+            phoneRequest = request.Method == "POST" && (request.Target == PhoneLinkPath ||
+                request.Target.StartsWith(PhoneLinkPath + "?", StringComparison.Ordinal));
             for (int i = 1; i < lines.Length; i++)
             {
                 int separator = lines[i].IndexOf(':');
@@ -346,7 +372,7 @@ namespace KTLanDrop
             string range = request.HasIfRange ? null : request.Range;
 
             if (path.StartsWith("/api/companion/", StringComparison.Ordinal))
-                HandleCompanion(stream, request, path, query);
+                HandleCompanion(client, stream, request, path, query);
             else if (get && path == "/")
                 SendText(stream, 200, "OK", "text/html; charset=utf-8", WebUi.Html);
             else if (get && path == "/api/files")
@@ -376,9 +402,9 @@ namespace KTLanDrop
                 SendNotFound(stream, head);
         }
 
-        private void HandleCompanion(NetworkStream stream, Request request, string path, string query)
+        private void HandleCompanion(TcpClient client, NetworkStream stream, Request request, string path, string query)
         {
-            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var serializer = new JavaScriptSerializer();
             try
             {
                 string operation;
@@ -386,6 +412,10 @@ namespace KTLanDrop
                 byte[] chunk = null;
                 switch (request.Method + " " + path)
                 {
+                    case "POST " + PhoneLinkPath:
+                        object reply = HandlePhoneLink(client, stream, request);
+                        SendText(stream, 200, "OK", JsonType, serializer.Serialize(reply));
+                        return;
                     case "GET /api/companion/info": operation = "info"; break;
                     case "GET /api/companion/uploads/status": operation = "status"; break;
                     case "POST /api/companion/uploads/init":
@@ -424,6 +454,105 @@ namespace KTLanDrop
             {
                 SendText(stream, error.Status, "Companion Error", JsonType, serializer.Serialize(error.Body));
             }
+        }
+
+        private void ExpirePhoneLink()
+        {
+            if (_phoneLink != null && _phoneLink.Age.ElapsedMilliseconds >= PhoneLinkTtl * 1000)
+                _phoneLink = null;
+        }
+
+        public bool TryGetActivePhoneLink(out string phoneName, out string browseUrl)
+        {
+            lock (_connectionLock)
+            {
+                ExpirePhoneLink();
+                phoneName = _phoneLink == null ? null : _phoneLink.Name;
+                browseUrl = _phoneLink == null ? null : _phoneLink.Url;
+                return _phoneLink != null;
+            }
+        }
+
+        private static Dictionary<string, object> ReadPhoneLink(NetworkStream stream, Request request)
+        {
+            string json = ReadTextBody(stream, request, 4096, new UTF8Encoding(false, true));
+            if (json != null)
+            {
+                try
+                {
+                    var parser = new JavaScriptSerializer { RecursionLimit = 8 };
+                    var data = parser.DeserializeObject(json) as Dictionary<string, object>;
+                    if (data != null) return data;
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (FormatException) { }
+                catch (OverflowException) { }
+            }
+            throw new CompanionUploadManager.Failure(400, "invalid_request", "Expected a UTF-8 JSON object up to 4096 bytes.");
+        }
+
+        private static string CleanPhoneName(string name)
+        {
+            var clean = new StringBuilder();
+            foreach (char c in name ?? "")
+                if (!char.IsControl(c)) clean.Append(c);
+            string value = clean.ToString().Trim();
+            if (value.Length == 0) return "Android Phone";
+            if (value.Length <= 48) return value;
+            return value.Substring(0, char.IsHighSurrogate(value[47]) ? 47 : 48);
+        }
+
+        private object HandlePhoneLink(TcpClient client, NetworkStream stream, Request request)
+        {
+            Socket socket = client.Client;
+            if (socket == null) throw new IOException("Connection closed.");
+            IPAddress address = ((IPEndPoint)socket.RemoteEndPoint).Address;
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            byte first = address.GetAddressBytes()[0];
+            if (address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address)
+                || first == 0 || first >= 224)
+                throw new CompanionUploadManager.Failure(403, "forbidden_source", "Expected a non-loopback unicast IPv4 address.");
+
+            var data = ReadPhoneLink(stream, request);
+            object field;
+            string id = data.TryGetValue("sessionId", out field) ? field as string : null;
+            if (id == null || !Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{16,64}\z"))
+                throw new CompanionUploadManager.Failure(400, "invalid_session_id", "Invalid session ID.");
+            if (!data.TryGetValue("active", out field) || !(field is bool))
+                throw new CompanionUploadManager.Failure(400, "invalid_request", "Expected a boolean active flag.");
+            bool active = (bool)field;
+            string observedIp = address.ToString();
+            PhoneLink next = null;
+            if (active)
+            {
+                if (!data.TryGetValue("port", out field) || !(field is int) || (int)field != 8890)
+                    throw new CompanionUploadManager.Failure(400, "invalid_port", "Expected port 8890.");
+                string token = data.TryGetValue("token", out field) ? field as string : null;
+                if (token == null || !Regex.IsMatch(token, @"\A[A-Za-z0-9_-]{32,128}\z"))
+                    throw new CompanionUploadManager.Failure(400, "invalid_token", "Invalid phone credential.");
+                data.TryGetValue("phoneName", out field);
+                next = new PhoneLink
+                {
+                    SessionId = id, Name = CleanPhoneName(field as string),
+                    Url = "http://" + observedIp + ":8890/#" + token
+                };
+            }
+
+            bool changed;
+            lock (_connectionLock)
+            {
+                if (!_running || !_clients.Contains(client)) throw new IOException("Server stopped.");
+                ExpirePhoneLink();
+                if (_phoneLink != null && _phoneLink.SessionId != id)
+                    throw new CompanionUploadManager.Failure(409, "session_conflict", "Another phone sharing session is currently active");
+                changed = _phoneLink == null ? active : !active || _phoneLink.Name != next.Name || _phoneLink.Url != next.Url;
+                _phoneLink = next;
+            }
+            var handler = OnPhoneLinkChanged;
+            if (changed && handler != null) handler();
+            if (!active) return new { ok = true, active = false };
+            return new { ok = true, active = true, expiresInSeconds = PhoneLinkTtl, observedIp };
         }
 
         private void HandleListFiles(NetworkStream stream, string relDir)
@@ -732,13 +861,14 @@ namespace KTLanDrop
             return true;
         }
 
-        private static string ReadTextBody(NetworkStream stream, Request request, int maxLength)
+        private static string ReadTextBody(NetworkStream stream, Request request, int maxLength, Encoding encoding = null)
         {
             if (request.ContentLength <= 0 || request.ContentLength > maxLength) return null;
             using (MemoryStream body = new MemoryStream((int)request.ContentLength))
             {
                 if (!ReadBody(stream, request, body)) return null;
-                return Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length);
+                try { return (encoding ?? Encoding.UTF8).GetString(body.GetBuffer(), 0, (int)body.Length); }
+                catch (DecoderFallbackException) { return null; }
             }
         }
 

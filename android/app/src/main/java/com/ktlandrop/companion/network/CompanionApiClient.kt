@@ -4,13 +4,17 @@ import com.ktlandrop.companion.data.CompanionSettings
 import com.ktlandrop.companion.data.ConnectionMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class CompanionInfo(
@@ -24,6 +28,30 @@ data class CompanionInfo(
     val receiveRootName: String,
     val chunkSizeBytes: Int,
     val maxFileSizeBytes: Long
+)
+
+data class PhoneLinkResult(
+    val active: Boolean,
+    val expiresInSeconds: Int,
+    val observedIp: String
+)
+
+data class PcFileItem(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val size: Long
+)
+
+data class PcFileListResult(
+    val dir: String,
+    val items: List<PcFileItem>
+)
+
+data class PcQuickShareItem(
+    val id: String,
+    val name: String,
+    val size: Long
 )
 
 sealed class InitUploadResult {
@@ -64,6 +92,27 @@ class CompanionApiException(
     val receivedBytes: Long? = null
 ) : IOException(message)
 
+private class ProgressByteArrayRequestBody(
+    private val mediaType: MediaType,
+    private val data: ByteArray,
+    private val byteCount: Int,
+    private val onBytesWritten: ((Int) -> Unit)?
+) : RequestBody() {
+    override fun contentType(): MediaType = mediaType
+    override fun contentLength(): Long = byteCount.toLong()
+
+    override fun writeTo(sink: BufferedSink) {
+        val step = 64 * 1024
+        var pos = 0
+        while (pos < byteCount) {
+            val toWrite = minOf(step, byteCount - pos)
+            sink.write(data, pos, toWrite)
+            pos += toWrite
+            onBytesWritten?.invoke(toWrite)
+        }
+    }
+}
+
 class CompanionApiClient {
 
     private val probeClient = OkHttpClient.Builder()
@@ -81,6 +130,11 @@ class CompanionApiClient {
 
     private val completeClient = transferClient.newBuilder()
         .readTimeout(300, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -122,10 +176,8 @@ class CompanionApiClient {
         isTailscale: Boolean = false,
         client: OkHttpClient = transferClient
     ): CompanionInfo = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${endpoint.trimEnd('/')}/api/companion/info")
-            .get()
-            .build()
+        val url = "${endpoint.trimEnd('/')}/api/companion/info".toHttpUrl()
+        val req = Request.Builder().url(url).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             val json = parseJsonOrThrow(resp.code, body)
@@ -193,11 +245,11 @@ class CompanionApiClient {
 
     suspend fun getUploadStatus(endpoint: String, uploadId: String): UploadStatusResult =
         withContext(Dispatchers.IO) {
-            val encodedId = URLEncoder.encode(uploadId, "UTF-8")
-            val req = Request.Builder()
-                .url("${endpoint.trimEnd('/')}/api/companion/uploads/status?uploadId=$encodedId")
-                .get()
+            val url = "${endpoint.trimEnd('/')}/api/companion/uploads/status".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("uploadId", uploadId)
                 .build()
+            val req = Request.Builder().url(url).get().build()
             transferClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 val json = parseJsonOrThrow(resp.code, body)
@@ -220,14 +272,16 @@ class CompanionApiClient {
         uploadId: String,
         offset: Long,
         bytes: ByteArray,
-        length: Int
+        length: Int,
+        onBytesWritten: ((Int) -> Unit)? = null
     ): ChunkResult = withContext(Dispatchers.IO) {
-        val encodedId = URLEncoder.encode(uploadId, "UTF-8")
-        val bodyReq = bytes.toRequestBody(octetMediaType, 0, length)
-        val req = Request.Builder()
-            .url("${endpoint.trimEnd('/')}/api/companion/uploads/chunk?uploadId=$encodedId&offset=$offset")
-            .put(bodyReq)
+        val url = "${endpoint.trimEnd('/')}/api/companion/uploads/chunk".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("uploadId", uploadId)
+            .addQueryParameter("offset", offset.toString())
             .build()
+        val bodyReq = ProgressByteArrayRequestBody(octetMediaType, bytes, length, onBytesWritten)
+        val req = Request.Builder().url(url).put(bodyReq).build()
 
         transferClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -267,6 +321,129 @@ class CompanionApiClient {
                 )
             }
         }
+
+    suspend fun registerPhoneLink(
+        endpoint: String,
+        sessionId: String,
+        phoneName: String,
+        port: Int,
+        token: String
+    ): PhoneLinkResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("sessionId", sessionId)
+            put("phoneName", phoneName)
+            put("port", port)
+            put("token", token)
+            put("active", true)
+        }.toString()
+
+        val req = Request.Builder()
+            .url("${endpoint.trimEnd('/')}/api/companion/phone-link")
+            .post(payload.toByteArray(Charsets.UTF_8).toRequestBody(jsonMediaType))
+            .build()
+
+        probeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+                throw toApiException(resp.code, json, body)
+            }
+            PhoneLinkResult(
+                active = json.optBoolean("active", true),
+                expiresInSeconds = json.optInt("expiresInSeconds", 60),
+                observedIp = json.optString("observedIp")
+            )
+        }
+    }
+
+    suspend fun unregisterPhoneLink(endpoint: String, sessionId: String) = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("sessionId", sessionId)
+            put("active", false)
+        }.toString()
+        val req = Request.Builder()
+            .url("${endpoint.trimEnd('/')}/api/companion/phone-link")
+            .post(payload.toByteArray(Charsets.UTF_8).toRequestBody(jsonMediaType))
+            .build()
+        runCatching { probeClient.newCall(req).execute().use { } }
+    }
+
+    suspend fun listPcFiles(endpoint: String, dir: String): PcFileListResult = withContext(Dispatchers.IO) {
+        val url = "${endpoint.trimEnd('/')}/api/files".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("dir", dir)
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        transferClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful) {
+                throw toApiException(resp.code, json, body)
+            }
+            val arr = json.optJSONArray("items")
+            val items = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            PcFileItem(
+                                name = obj.optString("name"),
+                                path = obj.optString("path"),
+                                isDir = obj.optBoolean("isDir", false),
+                                size = obj.optLong("size", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+            PcFileListResult(dir = json.optString("dir"), items = items)
+        }
+    }
+
+    suspend fun listPcQuickShares(endpoint: String): List<PcQuickShareItem> = withContext(Dispatchers.IO) {
+        val url = "${endpoint.trimEnd('/')}/api/quick-shares".toHttpUrl()
+        val req = Request.Builder().url(url).get().build()
+        transferClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful) {
+                throw toApiException(resp.code, json, body)
+            }
+            val arr = json.optJSONArray("items")
+            buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            PcQuickShareItem(
+                                id = obj.optString("id"),
+                                name = obj.optString("name"),
+                                size = obj.optLong("size", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun executeDownload(endpoint: String, key: String, isQuickShare: Boolean): Response {
+        val url = if (isQuickShare) {
+            "${endpoint.trimEnd('/')}/api/quick-download".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("id", key)
+                .addQueryParameter("dl", "1")
+                .build()
+        } else {
+            "${endpoint.trimEnd('/')}/api/download".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("path", key)
+                .addQueryParameter("dl", "1")
+                .build()
+        }
+        val req = Request.Builder().url(url).get().build()
+        return downloadClient.newCall(req).execute()
+    }
 
     private fun parseJsonOrThrow(httpCode: Int, body: String): JSONObject {
         return try {
