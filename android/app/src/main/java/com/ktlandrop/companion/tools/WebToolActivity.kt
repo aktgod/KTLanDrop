@@ -46,6 +46,7 @@ import com.ktlandrop.companion.ui.KTLanDropTheme
 class WebToolActivity : ComponentActivity() {
 
     private var webViewRef: WebView? = null
+    private var localProxy: CfAccessLocalProxy? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,21 +56,19 @@ class WebToolActivity : ComponentActivity() {
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "网页工具" }
         val cfClientId = intent.getStringExtra(EXTRA_CF_ID).orEmpty()
         val cfClientSecret = intent.getStringExtra(EXTRA_CF_SECRET).orEmpty()
-        val targetHost = runCatching { Uri.parse(targetUrl).host.orEmpty() }.getOrDefault("")
 
         if (targetUrl.isBlank()) {
             finish()
             return
         }
 
-        val cfHeaders: Map<String, String> = if (cfClientId.isNotBlank() && cfClientSecret.isNotBlank()) {
-            mapOf(
-                "CF-Access-Client-Id" to cfClientId,
-                "CF-Access-Client-Secret" to cfClientSecret
-            )
+        val proxy = if (cfClientId.isNotBlank() && cfClientSecret.isNotBlank()) {
+            runCatching { CfAccessLocalProxy(targetUrl, cfClientId, cfClientSecret) }.getOrNull()
         } else {
-            emptyMap()
+            null
         }
+        localProxy = proxy
+        val initialUrl = proxy?.localStartUrl ?: targetUrl
 
         setContent {
             KTLanDropTheme {
@@ -155,12 +154,10 @@ class WebToolActivity : ComponentActivity() {
                                         view: WebView?,
                                         request: WebResourceRequest?
                                     ): Boolean {
-                                        val uri = request?.url ?: return false
-                                        if (cfHeaders.isNotEmpty() &&
-                                            targetHost.isNotBlank() &&
-                                            uri.host.equals(targetHost, ignoreCase = true)
-                                        ) {
-                                            view?.loadUrl(uri.toString(), cfHeaders)
+                                        val reqUrl = request?.url?.toString() ?: return false
+                                        val rewritten = localProxy?.rewriteTargetUrlToLocal(reqUrl)
+                                        if (rewritten != null) {
+                                            view?.loadUrl(rewritten)
                                             return true
                                         }
                                         return false
@@ -171,11 +168,7 @@ class WebToolActivity : ComponentActivity() {
                                     }
                                 }
 
-                                if (cfHeaders.isNotEmpty()) {
-                                    loadUrl(targetUrl, cfHeaders)
-                                } else {
-                                    loadUrl(targetUrl)
-                                }
+                                loadUrl(initialUrl)
                             }
                         },
                         modifier = Modifier
@@ -191,6 +184,8 @@ class WebToolActivity : ComponentActivity() {
         CookieManager.getInstance().flush()
         webViewRef?.destroy()
         webViewRef = null
+        localProxy?.close()
+        localProxy = null
         super.onDestroy()
     }
 

@@ -13,8 +13,8 @@ android {
         applicationId = "com.ktlandrop.companion"
         minSdk = 34
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.0.0"
+        versionCode = 5
+        versionName = "2.0.2"
     }
 
     signingConfigs {
