@@ -573,6 +573,41 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun saveNezhaConfig(url: String, clientId: String, clientSecret: String) {
+        viewModelScope.launch {
+            settingsRepo.updateNezhaSettings(url, clientId, clientSecret)
+            _toastMessage.value = "哪吒监控与 Access 配置已保存"
+        }
+    }
+
+    fun addCustomWebTool(title: String, rawUrl: String, useCfAccess: Boolean) {
+        viewModelScope.launch {
+            val cur = settingsRepo.current()
+            val normalized = if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+                !rawUrl.startsWith("https://", ignoreCase = true)
+            ) "https://$rawUrl" else rawUrl
+            val next = cur.customWebTools + com.ktlandrop.companion.data.CustomWebTool(
+                id = UUID.randomUUID().toString(),
+                title = title,
+                url = normalized,
+                useCfAccess = useCfAccess
+            )
+            settingsRepo.saveCustomWebTools(next)
+            _toastMessage.value = "已添加自定义服务「$title」"
+        }
+    }
+
+    fun deleteCustomWebTool(id: String) {
+        viewModelScope.launch {
+            val cur = settingsRepo.current()
+            settingsRepo.saveCustomWebTools(cur.customWebTools.filterNot { it.id == id })
+        }
+    }
+
+    fun buildMediaUrl(endpoint: String, key: String, isQuickShare: Boolean): String {
+        return app.apiClient.buildDownloadUrl(endpoint, key, isQuickShare)
+    }
+
     private fun queryNameAndSize(uri: Uri): Pair<String?, Long> {
         return runCatching {
             app.contentResolver.query(

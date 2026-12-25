@@ -19,8 +19,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledIconButton
@@ -171,7 +171,7 @@ fun MessagesScreen(
                     },
                     enabled = !state.sending && input.isNotBlank()
                 ) {
-                    Icon(Icons.Rounded.Send, contentDescription = "发送")
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发送")
                 }
             }
         }

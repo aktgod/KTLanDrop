@@ -12,6 +12,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "ktlandrop_settings")
 
 enum class ConnectionMode(val label: String) {
@@ -19,6 +22,13 @@ enum class ConnectionMode(val label: String) {
     LAN_ONLY("仅局域网"),
     TAILSCALE_ONLY("仅 Tailscale")
 }
+
+data class CustomWebTool(
+    val id: String,
+    val title: String,
+    val url: String,
+    val useCfAccess: Boolean = false
+)
 
 data class CompanionSettings(
     val lanEndpoint: String = "",
@@ -33,7 +43,11 @@ data class CompanionSettings(
     val lastLibraryId: String = "",
     val lastReceiveRootName: String = "",
     val useAlbumFilter: Boolean = false,
-    val selectedAlbumKeys: Set<String> = emptySet()
+    val selectedAlbumKeys: Set<String> = emptySet(),
+    val nezhaUrl: String = "",
+    val cfAccessClientId: String = "",
+    val cfAccessClientSecret: String = "",
+    val customWebTools: List<CustomWebTool> = emptyList()
 )
 
 class SettingsRepository(private val context: Context) {
@@ -52,6 +66,10 @@ class SettingsRepository(private val context: Context) {
         val LAST_RECEIVE_ROOT_NAME = stringPreferencesKey("last_receive_root_name")
         val USE_ALBUM_FILTER = booleanPreferencesKey("use_album_filter")
         val SELECTED_ALBUM_KEYS = stringSetPreferencesKey("selected_album_keys")
+        val NEZHA_URL = stringPreferencesKey("nezha_url")
+        val CF_ACCESS_CLIENT_ID = stringPreferencesKey("cf_access_client_id")
+        val CF_ACCESS_CLIENT_SECRET = stringPreferencesKey("cf_access_client_secret")
+        val CUSTOM_WEB_TOOLS = stringPreferencesKey("custom_web_tools")
     }
 
     val settingsFlow: Flow<CompanionSettings> = context.dataStore.data.map { prefs ->
@@ -71,7 +89,11 @@ class SettingsRepository(private val context: Context) {
             lastLibraryId = prefs[Keys.LAST_LIBRARY_ID].orEmpty(),
             lastReceiveRootName = prefs[Keys.LAST_RECEIVE_ROOT_NAME].orEmpty(),
             useAlbumFilter = prefs[Keys.USE_ALBUM_FILTER] ?: false,
-            selectedAlbumKeys = prefs[Keys.SELECTED_ALBUM_KEYS] ?: emptySet()
+            selectedAlbumKeys = prefs[Keys.SELECTED_ALBUM_KEYS] ?: emptySet(),
+            nezhaUrl = prefs[Keys.NEZHA_URL].orEmpty(),
+            cfAccessClientId = prefs[Keys.CF_ACCESS_CLIENT_ID].orEmpty(),
+            cfAccessClientSecret = prefs[Keys.CF_ACCESS_CLIENT_SECRET].orEmpty(),
+            customWebTools = parseCustomTools(prefs[Keys.CUSTOM_WEB_TOOLS].orEmpty())
         )
     }
 
@@ -118,6 +140,53 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.USE_ALBUM_FILTER] = useFilter
             prefs[Keys.SELECTED_ALBUM_KEYS] = selectedKeys
         }
+    }
+
+    suspend fun updateNezhaSettings(url: String, clientId: String, clientSecret: String) {
+        context.dataStore.edit { prefs ->
+            val trimmed = url.trim().trimEnd('/')
+            prefs[Keys.NEZHA_URL] = if (trimmed.isNotEmpty() &&
+                !trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) "https://$trimmed" else trimmed
+            prefs[Keys.CF_ACCESS_CLIENT_ID] = clientId.trim()
+            prefs[Keys.CF_ACCESS_CLIENT_SECRET] = clientSecret.trim()
+        }
+    }
+
+    suspend fun saveCustomWebTools(tools: List<CustomWebTool>) {
+        val arr = JSONArray()
+        for (tool in tools) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", tool.id)
+                    put("title", tool.title)
+                    put("url", tool.url)
+                    put("useCfAccess", tool.useCfAccess)
+                }
+            )
+        }
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_WEB_TOOLS] = arr.toString()
+        }
+    }
+
+    private fun parseCustomTools(raw: String): List<CustomWebTool> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id")
+                    val title = o.optString("title")
+                    val url = o.optString("url")
+                    if (id.isNotBlank() && title.isNotBlank() && url.isNotBlank()) {
+                        add(CustomWebTool(id, title, url, o.optBoolean("useCfAccess", false)))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     companion object {

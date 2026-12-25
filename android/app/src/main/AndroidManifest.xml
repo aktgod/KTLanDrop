@@ -50,6 +50,31 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".player.VideoPlayerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:exported="false"
+            android:screenOrientation="sensor"
+            android:theme="@style/Theme.KTLanDropCompanion" />
+
+        <activity
+            android:name=".reader.ComicReaderActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:theme="@style/Theme.KTLanDropCompanion" />
+
+        <activity
+            android:name=".reader.ImageViewerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:theme="@style/Theme.KTLanDropCompanion" />
+
+        <activity
+            android:name=".tools.WebToolActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:theme="@style/Theme.KTLanDropCompanion" />
+
         <service
             android:name=".transfer.TransferJobService"
             android:exported="false"

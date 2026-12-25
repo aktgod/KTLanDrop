@@ -15,10 +15,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Card
@@ -115,7 +115,7 @@ private fun TaskRowCard(
         MediaCategory.PHOTO -> Icons.Rounded.Image
         MediaCategory.VIDEO -> Icons.Rounded.Videocam
         MediaCategory.MUSIC -> Icons.Rounded.AudioFile
-        else -> Icons.Rounded.InsertDriveFile
+        else -> Icons.AutoMirrored.Rounded.InsertDriveFile
     }
 
     Card(

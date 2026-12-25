@@ -67,6 +67,28 @@ data class ChatMessagesResult(
     val messages: List<ChatMessageItem>
 )
 
+data class ComicChapter(
+    val name: String,
+    val path: String,
+    val type: String
+)
+
+data class ComicInfoResult(
+    val series: String,
+    val current: String,
+    val currentName: String,
+    val chapters: List<ComicChapter>,
+    val pageUrls: List<String>,
+    val pageAspects: List<Float?>
+)
+
+data class ComicProgressResult(
+    val series: String,
+    val found: Boolean,
+    val path: String,
+    val page: Int
+)
+
 sealed class InitUploadResult {
     data class Duplicate(val libraryId: String, val relativePath: String) : InitUploadResult()
     data class Uploading(
@@ -513,6 +535,107 @@ class CompanionApiClient {
             }
         }
     }
+
+    fun buildDownloadUrl(endpoint: String, key: String, isQuickShare: Boolean): String {
+        return if (isQuickShare) {
+            "${endpoint.trimEnd('/')}/api/quick-download".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("id", key)
+                .build()
+                .toString()
+        } else {
+            "${endpoint.trimEnd('/')}/api/download".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("path", key)
+                .build()
+                .toString()
+        }
+    }
+
+    suspend fun getComicInfo(endpoint: String, relPath: String): ComicInfoResult = withContext(Dispatchers.IO) {
+        val base = endpoint.trimEnd('/')
+        val url = "$base/api/comic/info".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("path", relPath)
+            .addQueryParameter("sizes", "1")
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        transferClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful || json.has("error")) {
+                throw toApiException(resp.code, json, body)
+            }
+            val chArr = json.optJSONArray("chapters")
+            val chapters = buildList {
+                if (chArr != null) {
+                    for (i in 0 until chArr.length()) {
+                        val o = chArr.optJSONObject(i) ?: continue
+                        add(ComicChapter(o.optString("name"), o.optString("path"), o.optString("type")))
+                    }
+                }
+            }
+            val pArr = json.optJSONArray("pages")
+            val pageUrls = buildList {
+                if (pArr != null) {
+                    for (i in 0 until pArr.length()) {
+                        val rel = pArr.optString(i)
+                        if (rel.isNotBlank()) add("$base$rel")
+                    }
+                }
+            }
+            val sArr = json.optJSONArray("pageSizes")
+            val aspects = buildList {
+                for (i in pageUrls.indices) {
+                    val sz = sArr?.optJSONArray(i)
+                    val w = sz?.optInt(0, 0) ?: 0
+                    val h = sz?.optInt(1, 0) ?: 0
+                    add(if (w > 0 && h > 0) w.toFloat() / h.toFloat() else null)
+                }
+            }
+            ComicInfoResult(
+                series = json.optString("series"),
+                current = json.optString("current"),
+                currentName = json.optString("currentName"),
+                chapters = chapters,
+                pageUrls = pageUrls,
+                pageAspects = aspects
+            )
+        }
+    }
+
+    suspend fun getComicProgress(endpoint: String, series: String): ComicProgressResult = withContext(Dispatchers.IO) {
+        val url = "${endpoint.trimEnd('/')}/api/comic/progress".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("series", series)
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        probeClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val json = parseJsonOrThrow(resp.code, body)
+            if (!resp.isSuccessful) {
+                throw toApiException(resp.code, json, body)
+            }
+            ComicProgressResult(
+                series = json.optString("series", series),
+                found = json.optBoolean("found", false),
+                path = json.optString("path"),
+                page = json.optInt("page", 0)
+            )
+        }
+    }
+
+    suspend fun saveComicProgress(endpoint: String, series: String, chapterPath: String, page: Int) =
+        withContext(Dispatchers.IO) {
+            val form = "series=${java.net.URLEncoder.encode(series, "UTF-8")}" +
+                "&path=${java.net.URLEncoder.encode(chapterPath, "UTF-8")}" +
+                "&page=$page"
+            val req = Request.Builder()
+                .url("${endpoint.trimEnd('/')}/api/comic/progress")
+                .post(form.toByteArray(Charsets.UTF_8).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .build()
+            runCatching { probeClient.newCall(req).execute().use { } }
+        }
 
     private fun parseJsonOrThrow(httpCode: Int, body: String): JSONObject {
         return try {
