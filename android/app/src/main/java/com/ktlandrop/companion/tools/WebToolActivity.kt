@@ -11,6 +11,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -206,6 +207,22 @@ class WebToolActivity : ComponentActivity() {
             cfClientId: String = "",
             cfClientSecret: String = ""
         ) {
+            // When no CF Service Token is configured, use Chrome Custom Tabs:
+            // - 100% Chrome engine speed (HTTP/3, GPU)
+            // - Automatically shares Chrome's existing Cloudflare Access login cookies (no re-login!)
+            // - Hides URL bar on scroll and returns cleanly to KTLanDrop on back/close
+            if (cfClientId.isBlank() || cfClientSecret.isBlank()) {
+                val opened = runCatching {
+                    val customTabsIntent = CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setUrlBarHidingEnabled(true)
+                        .build()
+                    customTabsIntent.launchUrl(context, Uri.parse(url))
+                    true
+                }.getOrDefault(false)
+                if (opened) return
+            }
+
             context.startActivity(
                 Intent(context, WebToolActivity::class.java).apply {
                     putExtra(EXTRA_URL, url)
