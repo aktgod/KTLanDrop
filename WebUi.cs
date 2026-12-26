@@ -173,6 +173,27 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
   .r-top{padding-top:max(30px,calc(env(safe-area-inset-top) + 10px));}
   .ch-head{padding-top:max(30px,calc(env(safe-area-inset-top) + 14px));}
 }
+.shelf-head,.book-line,.shelf-tabs{display:flex;align-items:center;gap:8px}
+.shelf-head{justify-content:space-between;padding:8px 0 16px}
+.shelf-head h2{font-size:24px;letter-spacing:-.6px;margin:0}
+#bookCount,.book-sub{color:var(--muted);font-size:13px}
+#bookCount{margin-left:10px;font-weight:400}
+.shelf-tabs{margin:12px 0 20px;flex-wrap:wrap}
+.shelf-tabs button,.shelf-head button,.star{cursor:pointer;color:var(--muted);background:none;border:0;font-size:14px;min-height:44px;padding:0 14px;border-radius:14px}
+.shelf-tabs button.active,.shelf-head button{color:var(--primary);background:var(--primary-soft);font-weight:600}
+#bookGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(155px,44%),1fr));gap:26px 18px;padding-bottom:40px}
+.book{min-width:0}
+.book-cover{position:relative;display:block;cursor:pointer;width:100%;aspect-ratio:.73;padding:0;overflow:hidden;border:0;border-radius:12px;background:var(--card-alt);box-shadow:0 5px 14px #0002}
+.book-cover img{width:100%;height:100%;object-fit:cover;object-position:top;display:block}
+.book-cover span{position:absolute;left:10px;bottom:12px;background:#000b;color:white;border-radius:7px;padding:5px 8px;font-size:12px}
+.book-cover i{position:absolute;bottom:0;left:0;height:4px;background:var(--primary)}
+.book-line{margin-top:6px;justify-content:space-between}
+.book-line strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:15px}
+.star{min-width:48px;height:48px;padding:0;font-size:26px}
+.star[aria-pressed=true]{color:#df9810}
+.book-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#bookStatus{color:var(--muted);text-align:center;margin:10px 0}
+@media(max-width:440px){.tab{padding:7px 8px}.brand{font-size:14px}header{padding:9px 8px}.shelf-tabs button{padding:0 9px}.shelf-tabs{gap:3px}}
 </style>
 </head>
 <body>
@@ -181,6 +202,7 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
   <div class=""header-right"">
     <div class=""tabs"">
       <button id=""btnTabFiles"" class=""tab active"">文件</button>
+      <button id=""btnTabShelf"" class=""tab"">书架</button>
       <button id=""btnTabChat"" class=""tab"">文字<span id=""unread"" class=""badge"">0</span></button>
     </div>
     <button id=""btnTheme"" class=""icon-btn"" title=""切换深浅色"">☀</button>
@@ -208,6 +230,12 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
     </div>
     <div id=""crumb"" class=""crumb""></div>
     <div id=""fileList"" class=""section-card""></div>
+  </section>
+  <section id=""tab-shelf"" class=""panel"">
+    <div class=""shelf-head""><h2>我的书架<span id=""bookCount""></span></h2><button id=""scanBooks"">重新扫描</button></div>
+    <input id=""bookSearch"" class=""search"" type=""search"" placeholder=""搜索漫画或目录"" style=""width:100%"">
+    <div class=""shelf-tabs""><button class=""active"" data-filter=""all"">全部漫画</button><button data-filter=""recent"">最近阅读</button><button data-filter=""stars"">我的收藏</button></div>
+    <div id=""bookStatus"" role=""status""></div><div id=""bookGrid""></div>
   </section>
   <section id=""tab-chat"" class=""panel"">
     <div class=""chat-wrap"">
@@ -246,7 +274,7 @@ html[data-theme=""dark""] .msg.ipad .copy-btn{background:rgba(255,255,255,.18);c
 let curDir='', allItems=[], lastMsgId=0, serverSession='', unreadCount=0, curTab='files';
 let uploadQueue=[], isUploading=false, uploadSeq=1;
 let rInfo=null, rPage=0, rMode=localStorage.getItem('kt_mode')||'webtoon', rRtl=localStorage.getItem('kt_rtl')!=='0', touchX=0;
-let saveProgTimer=null, rScrollHandler=null, rScrollRaf=0;
+let restoreTimer=null, attachTimer=null, saveProgTimer=null, rScrollHandler=null, rScrollRaf=0;
 
 function updateMetaTheme(readerOpen){
   const m=document.getElementById('metaThemeColor');
@@ -286,6 +314,9 @@ function fmtSize(b){
 }
 function switchTab(tab){
   curTab=tab;
+  bookEl('btnTabShelf').classList.toggle('active',tab==='shelf');
+  bookEl('tab-shelf').classList.toggle('active',tab==='shelf');
+  if(tab==='shelf')loadBooks();
   document.getElementById('btnTabFiles').classList.toggle('active', tab==='files');
   document.getElementById('btnTabChat').classList.toggle('active', tab==='chat');
   document.getElementById('tab-files').classList.toggle('active', tab==='files');
@@ -583,16 +614,96 @@ document.getElementById('chCloseBtn').addEventListener('click', ()=>toggleDrawer
 document.getElementById('chDrawer').addEventListener('click', e=>{ if(e.target===e.currentTarget) toggleDrawer(false); });
 document.getElementById('rPrevChBtn').addEventListener('click', ()=>stepChapter(-1));
 document.getElementById('rNextChBtn').addEventListener('click', ()=>stepChapter(1));
-document.getElementById('rSlider').addEventListener('input', e=>jumpPage(Number(e.target.value)-1));
+document.getElementById('rSlider').addEventListener('input', e=>{if(rInfo)jumpPage(Number(e.target.value)-1);});
 
+let books=[], bookFilter='all', shelfRequest=0, shelfWarning='';
+const bookEl=id=>document.getElementById(id);
+bookEl('btnTabShelf').onclick=()=>switchTab('shelf');
+bookEl('bookSearch').oninput=renderBooks;
+bookEl('scanBooks').onclick=()=>loadBooks(true);
+document.querySelectorAll('.shelf-tabs button').forEach(btn=>btn.onclick=()=>{
+  bookFilter=btn.dataset.filter;
+  document.querySelectorAll('.shelf-tabs button').forEach(b=>b.classList.toggle('active',btn===b));
+  renderBooks();
+});
+async function loadBooks(refresh=false){
+  const id=++shelfRequest;
+  bookEl('bookStatus').textContent='正在读取电脑书架…';
+  bookEl('scanBooks').disabled=true;
+  try{
+    await progressWrite;
+    const response=await fetch('/api/comic/shelf?refresh='+(refresh?1:0),{cache:'no-store'});
+    if(!response.ok) throw Error();
+    const d=await response.json();
+    if(id!==shelfRequest)return;
+    books=d.books;
+    shelfWarning=d.unavailable?'请先在电脑端开启共享目录':d.partial?'部分目录未能扫描':'';
+    renderBooks();
+  }catch{
+    if(id===shelfRequest)bookEl('bookStatus').textContent='书架加载失败，请检查电脑连接后重新扫描';
+  }finally{if(id===shelfRequest)bookEl('scanBooks').disabled=false;}
+}
+function renderBooks(){
+  const grid=bookEl('bookGrid'), query=bookEl('bookSearch').value.trim().toLowerCase();
+  const list=books.filter(b=>(b.title+' '+b.series).toLowerCase().includes(query) &&
+    (bookFilter==='recent'?b.read:bookFilter==='stars'?b.favorite:true));
+  if(bookFilter==='recent')list.sort((a,b)=>b.last-a.last);
+  bookEl('bookCount').textContent=list.length+' 本';
+  bookEl('bookStatus').textContent=shelfWarning||(list.length?'':query?'没有匹配的漫画':
+    bookFilter==='recent'?'读过的漫画会在这里显示':bookFilter==='stars'?'点书名旁的星标即可收藏':'将漫画放入电脑共享目录下的 comic 文件夹后重新扫描');
+  grid.replaceChildren();
+  for(const b of list){
+    const card=document.createElement('article'); card.className='book';
+    const cover=document.createElement('button'); cover.className='book-cover';
+    cover.setAttribute('aria-label','打开 '+b.title);
+    const img=new Image(); img.loading='lazy'; img.decoding='async'; img.alt=b.title; img.src=b.cover;
+    cover.append(img); cover.onclick=()=>openReader(b.path,false,true);
+    if(b.read){
+      const label=document.createElement('span');
+      label.textContent=b.total?(b.page+1)+' / '+b.total+' 页':'第 '+(b.page+1)+' 页';cover.append(label);
+      if(b.total){const bar=document.createElement('i');bar.style.width=(100*(b.page+1)/b.total)+'%';cover.append(bar);}
+    }
+    const line=document.createElement('div');line.className='book-line';
+    const title=document.createElement('strong');title.textContent=b.title;
+    const star=document.createElement('button');star.className='star';
+    star.setAttribute('aria-pressed',String(b.favorite));star.textContent=b.favorite?'★':'☆';
+    star.setAttribute('aria-label',(b.favorite?'取消收藏 ':'收藏 ')+b.title);
+    star.onclick=async()=>{
+      if(b.favorite&&!confirm('取消所有设备上《'+b.title+'》的收藏？阅读进度会保留。'))return;
+      star.disabled=true;
+      try{
+        const res=await fetch('/api/comic/favorite',{method:'POST',body:new URLSearchParams({series:b.series,path:b.path,favorite:String(!b.favorite)})});
+        if(!res.ok)throw Error();
+        b.favorite=!b.favorite;renderBooks();
+      }catch{toast('收藏未保存，请刷新重试');star.disabled=false;}
+    };
+    line.append(title,star);
+    const sub=document.createElement('div');sub.className='book-sub';sub.textContent=b.read?'续读 · '+b.chapter:'开始阅读';
+    card.append(cover,line,sub);grid.append(card);
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)flushReading();
+  else if(curTab==='shelf'&&!bookEl('readerOverlay').classList.contains('open'))loadBooks();
+});
+window.addEventListener('pagehide',flushReading);
+let progressWrite=Promise.resolve(), pendingReading=null;
+function flushReading(){
+  clearTimeout(saveProgTimer);
+  const body=pendingReading;
+  if(!body)return;
+  pendingReading=null;
+  progressWrite=progressWrite.then(async()=>{
+    const res=await fetch('/api/comic/progress',{method:'POST',body,keepalive:true});
+    if(!res.ok)throw Error();
+  }).catch(()=>toast('阅读进度未同步到电脑'));
+}
 function saveProgress(){
   if(!rInfo||!rInfo.series) return;
   try{ localStorage.setItem('kt_prog_'+rInfo.series, JSON.stringify({path:rInfo.current,page:rPage})); }catch{}
+  pendingReading=new URLSearchParams({series:rInfo.series,path:rInfo.current,page:String(rPage),mode:rMode,total:String(rInfo.pages.length)});
   clearTimeout(saveProgTimer);
-  saveProgTimer = setTimeout(()=>{
-    const body='series='+encodeURIComponent(rInfo.series)+'&path='+encodeURIComponent(rInfo.current)+'&page='+encodeURIComponent(rPage);
-    fetch('/api/comic/progress',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body}).catch(()=>{});
-  }, 350);
+  saveProgTimer=setTimeout(flushReading,350);
 }
 
 async function fetchServerProgress(series){
@@ -600,12 +711,13 @@ async function fetchServerProgress(series){
     const r=await fetch('/api/comic/progress?series='+encodeURIComponent(series));
     if(!r.ok) return null;
     const d=await r.json();
-    if(d && d.found) return { path:d.path, page:Number(d.page)||0 };
+    if(d) return { path:d.path, page:Number(d.page)||0, mode:d.mode };
   }catch{}
   return null;
 }
 
 function detachReaderScroll(){
+  clearTimeout(restoreTimer); clearTimeout(attachTimer);
   const body=document.getElementById('rBody');
   if(rScrollHandler){ body.removeEventListener('scroll', rScrollHandler); rScrollHandler=null; }
   if(rScrollRaf){ cancelAnimationFrame(rScrollRaf); rScrollRaf=0; }
@@ -615,7 +727,10 @@ async function fetchComicInfo(path, includeSizes){
   const response=await fetch(url);
   return response.json();
 }
-async function openReader(path, keepPage){
+let readerRequest=0;
+async function openReader(path, keepPage, fromShelf=false){
+  const id=++readerRequest;
+  flushReading();
   const ov=document.getElementById('readerOverlay');
   ov.classList.add('open'); ov.classList.remove('r-hidden');
   document.documentElement.classList.add('reader-open');
@@ -623,39 +738,44 @@ async function openReader(path, keepPage){
   updateMetaTheme(true);
   const body=document.getElementById('rBody');
   detachReaderScroll(); body.scrollTop=0;
+  body.replaceChildren();rInfo=null;
   document.getElementById('rTitle').textContent='加载中...';
   try{
-    rInfo=await fetchComicInfo(path, rMode==='webtoon');
-  }catch{
-    toast('加载漫画信息失败'); closeReader(); return;
-  }
-  if(!rInfo.pages||!rInfo.pages.length){toast('该目录或压缩包内没有图片');closeReader();return;}
-  rPage=0;
-  if(!keepPage && rInfo.series){
-    let saved = await fetchServerProgress(rInfo.series);
-    if(!saved){
-      try{ saved=JSON.parse(localStorage.getItem('kt_prog_'+rInfo.series)||'null'); }catch{}
-    }
-    if(saved && saved.path && saved.path !== rInfo.current){
-      const match = (rInfo.chapters||[]).find(c=>c.path===saved.path);
-      if(match && path === rInfo.series){
-        await openReader(saved.path, true);
-        if(saved.page>0 && saved.page<rInfo.pages.length){
-          jumpPage(saved.page);
-          toast('已续读：'+rInfo.currentName+' 第 '+(saved.page+1)+' 页');
+    let mode=rMode;
+    let info=await fetchComicInfo(path,mode==='webtoon');
+    let page=0;
+    if(!keepPage && info.series){
+      await progressWrite;
+      let saved=await fetchServerProgress(info.series);
+      if(!saved){
+        try{saved=JSON.parse(localStorage.getItem('kt_prog_'+info.series)||'null');}catch{}
+      }
+      if(saved){
+        if(saved.mode==='webtoon'||saved.mode==='page')mode=saved.mode;
+        if(saved.path && saved.path!==info.current && (fromShelf||path===info.series)
+           && (info.chapters||[]).some(c=>c.path===saved.path)){
+          info=await fetchComicInfo(saved.path,mode==='webtoon');
         }
-        return;
+        if(saved.path===info.current && saved.page>0 && saved.page<info.pages.length)page=saved.page;
       }
     }
-    if(saved && saved.path===rInfo.current && saved.page>0 && saved.page<rInfo.pages.length){
-      rPage=saved.page; toast('已恢复到第 '+(rPage+1)+' 页');
-    }
+    if(mode==='webtoon' && !info.pageSizes && info.current)info=await fetchComicInfo(info.current,true);
+    if(id!==readerRequest)return;
+    if(!info.pages||!info.pages.length){toast('该目录或压缩包内没有图片');closeReader();return;}
+    rInfo=info;rPage=page;rMode=mode;
+    if(page)toast('已恢复到第 '+(page+1)+' 页');
+  }catch{
+    if(id===readerRequest){toast('加载漫画信息失败');closeReader();}
+    return;
   }
   document.getElementById('rTitle').textContent=rInfo.currentName||'阅读';
   renderChapters(); renderReaderBody();
 }
 
 function closeReader(){
+  readerRequest++;
+  flushReading();
+  if(curTab==='shelf')loadBooks();
   detachReaderScroll();
   document.getElementById('readerOverlay').classList.remove('open');
   document.documentElement.classList.remove('reader-open');
@@ -733,9 +853,9 @@ function renderReaderBody(){
     });
     body.appendChild(wrap);
     body.scrollTop=0;
-    if(rPage>0 && imgList[rPage]){ setTimeout(()=>imgList[rPage].scrollIntoView(), 120); }
+    if(rPage>0 && imgList[rPage]){ restoreTimer=setTimeout(()=>imgList[rPage]?.scrollIntoView(), 120); }
     const pageTxtEl=document.getElementById('rPageTxt');
-    setTimeout(()=>{
+    attachTimer=setTimeout(()=>{
       rScrollHandler=()=>{
         if(rScrollRaf) return;
         rScrollRaf=requestAnimationFrame(()=>{
@@ -794,6 +914,7 @@ function turnPage(delta){
   jumpPage(next);
 }
 function stepChapter(delta){
+  if(!rInfo)return;
   if(!rInfo||!rInfo.chapters)return;
   const idx=rInfo.chapters.findIndex(c=>c.path===rInfo.current);
   const ni=idx+delta;

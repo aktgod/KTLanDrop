@@ -46,6 +46,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ktlandrop.companion.data.db.MediaCategory
 import com.ktlandrop.companion.player.VideoPlayerActivity
+import com.ktlandrop.companion.player.Episode
+import com.ktlandrop.companion.ui.VIDEO_EXTS
 import com.ktlandrop.companion.reader.ComicReaderActivity
 import com.ktlandrop.companion.reader.ImageViewerActivity
 import com.ktlandrop.companion.tools.WebToolActivity
@@ -79,7 +81,6 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val transferState by viewModel.transferState.collectAsStateWithLifecycle()
-    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val phoneShareState by viewModel.phoneShareState.collectAsStateWithLifecycle()
     val pcBrowserState by viewModel.pcBrowserState.collectAsStateWithLifecycle()
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
@@ -269,25 +270,35 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                 )
                 1 -> PcFilesScreen(
                     browserState = pcBrowserState,
-                    downloadState = downloadState,
                     onLoadDirectory = { viewModel.loadPcDirectory(it) },
                     onLoadQuickShares = { viewModel.loadPcQuickShares() },
                     onOpenVideo = { endpoint, key, title, isQuick ->
+                        fun episode(path: String, name: String, size: Long) = Episode(
+                            viewModel.buildMediaUrl(endpoint, path, isQuick), name,
+                            "${pcBrowserState.pcId}:$isQuick:$size:$path"
+                        )
+                        val candidates = if (isQuick) pcBrowserState.quickShares.map { episode(it.id, it.name, it.size) }
+                        else pcBrowserState.files.filterNot { it.isDir }.map { episode(it.path, it.name, it.size) }
                         val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
-                        VideoPlayerActivity.launch(context, url, title)
+                        val selected = candidates.firstOrNull { it.url == url } ?: episode(key, title, 0)
+                        val playlist = if (title.substringAfterLast('.').lowercase() in VIDEO_EXTS)
+                            candidates.filter { it.title.substringAfterLast('.').lowercase() in VIDEO_EXTS }
+                        else listOf(selected)
+                        VideoPlayerActivity.launch(context, selected, playlist)
                     },
                     onOpenComic = { endpoint, relPath ->
-                        ComicReaderActivity.launch(context, endpoint, relPath)
+                        ComicReaderActivity.launch(context, endpoint, relPath, pcBrowserState.pcId)
                     },
                     onOpenImage = { endpoint, key, title, isQuick ->
                         val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
                         ImageViewerActivity.launch(context, url, title)
                     },
-                    onDownloadFile = { viewModel.downloadPcFile(it) },
-                    onDownloadQuickShare = { viewModel.downloadPcQuickShare(it) }
+                    onDownload = viewModel::enqueueDownloads
                 )
                 2 -> QueueScreen(
-                    tasks = tasks,
+                    allTasks = tasks,
+                    running = transferState.isRunning,
+                    onPause = viewModel::pauseTransfer,
                     speedBytesPerSec = transferState.speedBytesPerSec,
                     onRetryAll = { viewModel.resumeTransfer() },
                     onRetryTask = { viewModel.retryTask(it) },

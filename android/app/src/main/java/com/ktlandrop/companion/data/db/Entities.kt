@@ -7,6 +7,7 @@ import androidx.room.PrimaryKey
 object TaskStatus {
     const val QUEUED = "queued"
     const val HASHING = "hashing"
+    const val DOWNLOADING = "downloading"
     const val UPLOADING = "uploading"
     const val COMPLETED = "completed"
     const val DUPLICATE = "duplicate"
@@ -56,6 +57,8 @@ data class TransferTaskEntity(
     val takenAtMs: Long,
     val generationModified: Long,
     val sha256: String? = null,
+    val downloadKey: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "0") val quickShare: Boolean = false,
     val uploadId: String? = null,
     val targetPcId: String? = null,
     val targetLibraryId: String? = null,

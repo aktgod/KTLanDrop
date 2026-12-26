@@ -75,13 +75,20 @@ namespace KTLanDrop
             public string Type; // "zip" or "dir"
         }
 
-        private static bool HasDirectImages(string dirPath)
+        internal static bool IsCover(string file)
+        {
+            string name = Path.GetFileNameWithoutExtension(file).ToLowerInvariant();
+            return name == "cover" || name == "folder" || name == "封面";
+        }
+
+        internal static bool HasDirectImages(string dirPath)
         {
             try
             {
                 foreach (string f in Directory.GetFiles(dirPath))
                 {
-                    if (IsImageFile(f) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0) return true;
+                    if (IsImageFile(f) && !IsCover(f) && !Path.GetFileName(f).StartsWith(".")
+                        && (File.GetAttributes(f) & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0) return true;
                 }
             }
             catch { }
@@ -138,6 +145,7 @@ namespace KTLanDrop
 
             string seriesDir;
             string activeRel = PathGuard.RelativePath(root, full);
+            if (activeRel.Length == 0) activeRel = "/";
 
             if (isDir && !HasDirectImages(full))
             {
@@ -203,7 +211,8 @@ namespace KTLanDrop
                 {
                     foreach (string f in Directory.GetFiles(full))
                     {
-                        if (IsImageFile(f) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0)
+                        if (IsImageFile(f) && !Path.GetFileName(f).StartsWith(".")
+                            && (File.GetAttributes(f) & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0)
                         {
                             string name = Path.GetFileName(f);
                             pages.Add(name);

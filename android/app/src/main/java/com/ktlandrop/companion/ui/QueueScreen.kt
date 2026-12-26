@@ -28,7 +28,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.material3.FilterChip
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -40,16 +41,25 @@ import com.ktlandrop.companion.data.db.TransferTaskEntity
 
 @Composable
 fun QueueScreen(
-    tasks: List<TransferTaskEntity>,
+    allTasks: List<TransferTaskEntity>,
+    running: Boolean,
+    onPause: () -> Unit,
     speedBytesPerSec: Long,
     onRetryAll: () -> Unit,
     onRetryTask: (TransferTaskEntity) -> Unit,
     onDeleteTask: (TransferTaskEntity) -> Unit,
     onClearFinished: () -> Unit
 ) {
-    val hasFailedOrPaused = tasks.any { it.status == TaskStatus.FAILED || it.status == TaskStatus.PAUSED }
+    var tab by remember { mutableIntStateOf(0) }
+    val tasks = allTasks.filter { tab == 0 || (it.downloadKey != null) == (tab == 2) }
+    val canResume = allTasks.any { it.status != TaskStatus.COMPLETED && it.status != TaskStatus.DUPLICATE }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("全部", "↑ 上传", "↓ 下载").forEachIndexed { index, label ->
+                FilterChip(selected = index == tab, onClick = { tab = index }, label = { Text(label) })
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -63,9 +73,11 @@ fun QueueScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Row {
-                if (hasFailedOrPaused) {
+                if (running) {
+                    TextButton(onClick = onPause) { Text("暂停全部") }
+                } else if (canResume) {
                     TextButton(onClick = onRetryAll) {
-                        Text("全部重试")
+                        Text("继续全部")
                     }
                 }
                 TextButton(onClick = onClearFinished) {
@@ -94,7 +106,7 @@ fun QueueScreen(
                 items(tasks, key = { it.id }) { task ->
                     TaskRowCard(
                         task = task,
-                        liveSpeed = if (task.status == TaskStatus.UPLOADING) speedBytesPerSec else 0L,
+                        liveSpeed = if (task.status in listOf(TaskStatus.UPLOADING, TaskStatus.DOWNLOADING)) speedBytesPerSec else 0L,
                         onRetry = { onRetryTask(task) },
                         onDelete = { onDeleteTask(task) }
                     )
@@ -143,7 +155,7 @@ private fun TaskRowCard(
                     )
                     val speedSuffix = if (liveSpeed > 0L) " · ${formatBytes(liveSpeed)}/s" else ""
                     Text(
-                        text = "${statusLabel(task.status)} · ${formatBytes(task.size)}$speedSuffix",
+                        text = (if (task.downloadKey != null) "↓ " else "↑ ") + "${statusLabel(task.status)} · ${formatBytes(task.size)}$speedSuffix",
                         style = MaterialTheme.typography.bodySmall,
                         color = when (task.status) {
                             TaskStatus.FAILED -> MaterialTheme.colorScheme.error
@@ -158,16 +170,17 @@ private fun TaskRowCard(
                         Icon(Icons.Rounded.Replay, contentDescription = "重试")
                     }
                 }
-                if (task.status != TaskStatus.UPLOADING && task.status != TaskStatus.HASHING) {
+                if (task.status !in listOf(TaskStatus.UPLOADING, TaskStatus.DOWNLOADING, TaskStatus.HASHING, TaskStatus.QUEUED)) {
                     IconButton(onClick = onDelete) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除")
                     }
                 }
             }
 
-            if (task.status == TaskStatus.UPLOADING && task.size > 0L) {
+            if (task.size > 0L && task.status !in listOf(TaskStatus.COMPLETED, TaskStatus.DUPLICATE) && task.receivedBytes > 0L) {
                 Spacer(Modifier.height(6.dp))
                 val progress = (task.receivedBytes.toFloat() / task.size.toFloat()).coerceIn(0f, 1f)
+                Text("${formatBytes(task.receivedBytes)} · ${(progress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall)
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier.fillMaxWidth()
@@ -200,6 +213,7 @@ private fun TaskRowCard(
 private fun statusLabel(status: String): String = when (status) {
     TaskStatus.QUEUED -> "等待中"
     TaskStatus.HASHING -> "校验指纹"
+    TaskStatus.DOWNLOADING -> "下载中"
     TaskStatus.UPLOADING -> "上传中"
     TaskStatus.COMPLETED -> "已完成"
     TaskStatus.DUPLICATE -> "秒传（已去重）"

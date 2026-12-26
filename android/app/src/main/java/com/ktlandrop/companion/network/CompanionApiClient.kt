@@ -3,6 +3,8 @@ package com.ktlandrop.companion.network
 import com.ktlandrop.companion.data.CompanionSettings
 import com.ktlandrop.companion.data.ConnectionMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType
@@ -86,8 +88,15 @@ data class ComicProgressResult(
     val series: String,
     val found: Boolean,
     val path: String,
-    val page: Int
+    val page: Int,
+    val mode: String
 )
+
+data class ShelfBook(
+    val series: String, val title: String, val path: String, val chapter: String, val cover: String,
+    val read: Boolean, val last: Long, val page: Int, val total: Int, val favorite: Boolean
+)
+data class ComicShelf(val books: List<ShelfBook>, val partial: Boolean)
 
 sealed class InitUploadResult {
     data class Duplicate(val libraryId: String, val relativePath: String) : InitUploadResult()
@@ -463,7 +472,7 @@ class CompanionApiClient {
         }
     }
 
-    fun executeDownload(endpoint: String, key: String, isQuickShare: Boolean): Response {
+    fun downloadCall(endpoint: String, key: String, isQuickShare: Boolean, offset: Long, digest: String?): okhttp3.Call {
         val url = if (isQuickShare) {
             "${endpoint.trimEnd('/')}/api/quick-download".toHttpUrl()
                 .newBuilder()
@@ -477,8 +486,11 @@ class CompanionApiClient {
                 .addQueryParameter("dl", "1")
                 .build()
         }
-        val req = Request.Builder().url(url).get().build()
-        return downloadClient.newCall(req).execute()
+        val req = Request.Builder().url(url).header("Accept-Encoding", "identity")
+        if (offset > 0 && digest != null) {
+            req.header("Range", "bytes=$offset-").header("X-KT-Prefix-SHA256", digest)
+        }
+        return (if (offset > 0) completeClient else downloadClient).newCall(req.get().build())
     }
 
     suspend fun getMessages(
@@ -620,21 +632,52 @@ class CompanionApiClient {
                 series = json.optString("series", series),
                 found = json.optBoolean("found", false),
                 path = json.optString("path"),
-                page = json.optInt("page", 0)
+                page = json.optInt("page", 0), mode = json.optString("mode")
             )
         }
     }
 
-    suspend fun saveComicProgress(endpoint: String, series: String, chapterPath: String, page: Int) =
+    suspend fun comicShelf(endpoint: String, refresh: Boolean): ComicShelf = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url("${endpoint.trimEnd('/')}/api/comic/shelf?refresh=${if (refresh) 1 else 0}").build()
+        transferClient.newCall(req).execute().use { resp ->
+            if (resp.code == 404) error("请先更新电脑端 KTLanDrop")
+            if (!resp.isSuccessful) error("书架加载失败 (${resp.code})")
+            val json = JSONObject(resp.body!!.string())
+            if (json.optBoolean("unavailable")) error("请在电脑端开启共享目录")
+            val items = json.getJSONArray("books")
+            ComicShelf(List(items.length()) { i ->
+                val b = items.getJSONObject(i)
+                ShelfBook(b.getString("series"), b.getString("title"), b.getString("path"),
+                    b.getString("chapter"), b.getString("cover"), b.getBoolean("read"),
+                    b.getLong("last"), b.getInt("page"), b.getInt("total"), b.getBoolean("favorite"))
+            }, json.optBoolean("partial"))
+        }
+    }
+
+    suspend fun favorite(endpoint: String, book: ShelfBook, value: Boolean) = withContext(Dispatchers.IO) {
+        val body = okhttp3.FormBody.Builder().add("series", book.series).add("path", book.path)
+            .add("favorite", value.toString()).build()
+        val req = Request.Builder().url("${endpoint.trimEnd('/')}/api/comic/favorite").post(body).build()
+        transferClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("收藏未保存，请刷新后重试")
+        }
+    }
+
+    private val progressLock = Mutex()
+
+    suspend fun saveComicProgress(endpoint: String, series: String, chapterPath: String, page: Int,
+                                  total: Int, webtoon: Boolean) =
         withContext(Dispatchers.IO) {
             val form = "series=${java.net.URLEncoder.encode(series, "UTF-8")}" +
                 "&path=${java.net.URLEncoder.encode(chapterPath, "UTF-8")}" +
-                "&page=$page"
+                "&page=$page&total=$total&mode=${if (webtoon) "webtoon" else "page"}"
             val req = Request.Builder()
                 .url("${endpoint.trimEnd('/')}/api/comic/progress")
                 .post(form.toByteArray(Charsets.UTF_8).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                 .build()
-            runCatching { probeClient.newCall(req).execute().use { } }
+            progressLock.withLock {
+                runCatching { probeClient.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+            }
         }
 
     private fun parseJsonOrThrow(httpCode: Int, body: String): JSONObject {

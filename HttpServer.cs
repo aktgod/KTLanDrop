@@ -70,6 +70,7 @@ namespace KTLanDrop
 
         // Protected by _connectionLock together with server shutdown.
         private PhoneLink _phoneLink;
+        private readonly ComicLibrary _comicLibrary = new ComicLibrary();
 
         public HttpServer(string shareRoot, string receiveRoot, int port)
         {
@@ -254,6 +255,7 @@ namespace KTLanDrop
             public long ContentLength = -1;
             public string Range;
             public bool HasIfRange;
+            public string PrefixDigest;
             public byte[] Buffer;
             public int BodyStart;
             public int BufferedLength;
@@ -354,6 +356,8 @@ namespace KTLanDrop
                 }
                 else if (name.Equals("Range", StringComparison.OrdinalIgnoreCase))
                     request.Range = request.Range == null ? value : request.Range + "," + value;
+                else if (name.Equals("X-KT-Prefix-SHA256", StringComparison.OrdinalIgnoreCase))
+                    request.PrefixDigest = value;
                 else if (name.Equals("If-Range", StringComparison.OrdinalIgnoreCase))
                     request.HasIfRange = true;
             }
@@ -380,9 +384,9 @@ namespace KTLanDrop
             else if (get && path == "/api/quick-shares")
                 SendQuickShares(stream);
             else if ((get || head) && path == "/api/quick-download")
-                HandleQuickDownload(stream, GetQueryParam(query, "id"), GetQueryParam(query, "dl") == "1", head, range);
+                HandleQuickDownload(stream, GetQueryParam(query, "id"), GetQueryParam(query, "dl") == "1", head, range, request.PrefixDigest);
             else if ((get || head) && path == "/api/download")
-                HandleDownload(stream, GetQueryParam(query, "path"), GetQueryParam(query, "dl") == "1", head, range);
+                HandleDownload(stream, GetQueryParam(query, "path"), GetQueryParam(query, "dl") == "1", head, range, request.PrefixDigest);
             else if (post && path == "/api/upload")
                 HandleUpload(client, stream, request, GetQueryParam(query, "name"));
             else if (get && path == "/api/messages")
@@ -394,6 +398,10 @@ namespace KTLanDrop
                     GetQueryParam(query, "sizes") == "1"));
             else if ((get || head) && path == "/api/comic/page")
                 ComicHelper.ServeComicPage(stream, ShareRoot, GetQueryParam(query, "path"), GetQueryParam(query, "entry"), head);
+            else if (get && path == "/api/comic/shelf")
+                SendText(stream, 200, "OK", JsonType, _comicLibrary.List(ShareRoot, GetQueryParam(query, "refresh") == "1"));
+            else if (post && path == "/api/comic/favorite")
+                HandleFavorite(stream, request);
             else if (get && path == "/api/comic/progress")
                 HandleGetProgress(stream, GetQueryParam(query, "series"));
             else if (post && path == "/api/comic/progress")
@@ -621,7 +629,7 @@ namespace KTLanDrop
             SendText(stream, 200, "OK", JsonType, "{\"items\":[" + items + "]}");
         }
 
-        private void HandleQuickDownload(NetworkStream stream, string id, bool forceDownload, bool headOnly, string range)
+        private void HandleQuickDownload(NetworkStream stream, string id, bool forceDownload, bool headOnly, string range, string prefixDigest)
         {
             QuickShareItem item;
             lock (_quickShareLock) { item = _quickShares.Find(x => x.Id == id); }
@@ -633,10 +641,10 @@ namespace KTLanDrop
                 return;
             }
 
-            SendFile(stream, fullPath, forceDownload, headOnly, range);
+            SendFile(stream, fullPath, forceDownload, headOnly, range, prefixDigest);
         }
 
-        private void HandleDownload(NetworkStream stream, string relativePath, bool forceDownload, bool headOnly, string range)
+        private void HandleDownload(NetworkStream stream, string relativePath, bool forceDownload, bool headOnly, string range, string prefixDigest)
         {
             string file;
             if (string.IsNullOrEmpty(relativePath) || !PathGuard.TryResolve(ShareRoot, relativePath, out file))
@@ -645,10 +653,10 @@ namespace KTLanDrop
                 return;
             }
 
-            SendFile(stream, file, forceDownload, headOnly, range);
+            SendFile(stream, file, forceDownload, headOnly, range, prefixDigest);
         }
 
-        private static void SendFile(NetworkStream stream, string fullPath, bool forceDownload, bool headOnly, string range)
+        private static void SendFile(NetworkStream stream, string fullPath, bool forceDownload, bool headOnly, string range, string prefixDigest)
         {
             FileStream file;
             try { file = File.OpenRead(fullPath); }
@@ -667,6 +675,21 @@ namespace KTLanDrop
                     WriteHeaders(stream, 416, "Range Not Satisfiable", TextType, 0,
                         extraHeaders + "Content-Range: bytes */" + length.ToString(CultureInfo.InvariantCulture) + "\r\n");
                     return;
+                }
+
+                // Only resumed Companion transfers pay for validation. Keep the file open
+                // from prefix verification through delivery so both use the same bytes.
+                if (partial && !headOnly && prefixDigest != null)
+                {
+                    if (start > 0 && Regex.IsMatch(prefixDigest, @"\A[0-9a-f]{64}\z") &&
+                        PrefixMatches(file, start, prefixDigest))
+                        extraHeaders += "X-KT-Prefix-SHA256: " + prefixDigest + "\r\n";
+                    else
+                    {
+                        partial = false;
+                        start = 0;
+                        end = length - 1;
+                    }
                 }
 
                 string extension = Path.GetExtension(fullPath).ToLowerInvariant();
@@ -691,6 +714,23 @@ namespace KTLanDrop
                     stream.Write(buffer, 0, read);
                     remaining -= read;
                 }
+            }
+        }
+
+        private static bool PrefixMatches(FileStream file, long count, string digest)
+        {
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] buffer = new byte[128 * 1024];
+                while (count > 0)
+                {
+                    int read = file.Read(buffer, 0, (int)Math.Min(count, buffer.Length));
+                    if (read == 0) return false;
+                    hash.TransformBlock(buffer, 0, read, buffer, 0);
+                    count -= read;
+                }
+                hash.TransformFinalBlock(buffer, 0, 0);
+                return BitConverter.ToString(hash.Hash).Replace("-", "").Equals(digest, StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -921,10 +961,8 @@ namespace KTLanDrop
                 return;
             }
 
-            string chapter;
-            int page;
-            bool found;
-            try { found = ComicProgressStore.GetProgress(ProgressKey(series), out chapter, out page); }
+            ComicProgressStore.Progress progress;
+            try { progress = ComicProgressStore.Read(ProgressKey(series)); }
             catch (Exception ex)
             {
                 if (!IsProgressError(ex)) throw;
@@ -932,9 +970,26 @@ namespace KTLanDrop
                 return;
             }
 
-            SendText(stream, 200, "OK", JsonType, "{\"series\":\"" + JsonEscape(series)
-                + "\",\"found\":" + (found ? "true" : "false") + ",\"path\":\"" + JsonEscape(chapter)
-                + "\",\"page\":" + page.ToString(CultureInfo.InvariantCulture) + "}");
+            SendText(stream, 200, "OK", JsonType, new JavaScriptSerializer().Serialize(new {
+                series = series, found = !String.IsNullOrEmpty(progress.Path), path = progress.Path ?? "",
+                page = progress.Page, mode = progress.Mode ?? "", favorite = progress.Favorite
+            }));
+        }
+
+        private void HandleFavorite(NetworkStream stream, Request request)
+        {
+            string body = ReadTextBody(stream, request, 32768);
+            string series = GetQueryParam(body, "series");
+            string root = ShareRoot;
+            bool favorite;
+            if (!bool.TryParse(GetQueryParam(body, "favorite"), out favorite)
+                || !ComicLibrary.ValidChapter(root, series, GetQueryParam(body, "path")))
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid book");
+                return;
+            }
+            ComicProgressStore.Update(root + "|" + series, null, 0, 0, null, favorite);
+            SendText(stream, 200, "OK", JsonType, "{\"ok\":true}");
         }
 
         private void HandleSaveProgress(NetworkStream stream, Request request)
@@ -950,7 +1005,17 @@ namespace KTLanDrop
                 return;
             }
 
-            try { ComicProgressStore.SaveProgress(ProgressKey(series), chapter, page); }
+            string root = ShareRoot;
+            string mode = GetQueryParam(body, "mode");
+            int total;
+            int.TryParse(GetQueryParam(body, "total"), out total);
+            if (!ComicLibrary.ValidChapter(root, series, chapter)
+                || (mode != null && mode != "webtoon" && mode != "page") || total < 0 || (total > 0 && page >= total))
+            {
+                SendJsonError(stream, 400, "Bad Request", "Invalid comic chapter");
+                return;
+            }
+            try { ComicProgressStore.Update(root + "|" + series, chapter, page, total, mode, null); }
             catch (Exception ex)
             {
                 if (!IsProgressError(ex)) throw;

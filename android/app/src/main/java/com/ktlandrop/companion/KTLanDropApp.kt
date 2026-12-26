@@ -8,7 +8,6 @@ import com.ktlandrop.companion.data.SettingsRepository
 import com.ktlandrop.companion.data.db.CompanionDatabase
 import com.ktlandrop.companion.network.CompanionApiClient
 import com.ktlandrop.companion.scanner.MediaScanner
-import com.ktlandrop.companion.transfer.PcDownloadManager
 import com.ktlandrop.companion.transfer.UploadEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,8 +27,7 @@ class KTLanDropApp : Application() {
         private set
     lateinit var uploadEngine: UploadEngine
         private set
-    lateinit var pcDownloadManager: PcDownloadManager
-        private set
+
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -41,7 +39,6 @@ class KTLanDropApp : Application() {
         apiClient = CompanionApiClient()
         mediaScanner = MediaScanner(this)
         uploadEngine = UploadEngine(this, settingsRepository, database, apiClient)
-        pcDownloadManager = PcDownloadManager(this, apiClient)
         cleanupOrphanedSharedCache()
     }
 

@@ -19,7 +19,6 @@ import com.ktlandrop.companion.network.PcQuickShareItem
 import com.ktlandrop.companion.phoneshare.PhoneShareController
 import com.ktlandrop.companion.phoneshare.PhoneShareState
 import com.ktlandrop.companion.scanner.ScanSummary
-import com.ktlandrop.companion.transfer.PcDownloadState
 import com.ktlandrop.companion.transfer.TransferRuntimeState
 import com.ktlandrop.companion.transfer.TransferScheduler
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +45,7 @@ data class PcBrowserState(
     val currentDir: String = "",
     val files: List<PcFileItem> = emptyList(),
     val quickShares: List<PcQuickShareItem> = emptyList(),
+    val pcId: String = "",
     val activeEndpoint: String = "",
     val error: String? = null
 )
@@ -71,7 +71,6 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val transferState: StateFlow<TransferRuntimeState> = app.uploadEngine.state
-    val downloadState: StateFlow<PcDownloadState> = app.pcDownloadManager.state
     val phoneShareState: StateFlow<PhoneShareState> = PhoneShareController.state
 
     private val _probeState = MutableStateFlow(ConnectionProbeState())
@@ -372,6 +371,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     showingQuickShares = false,
                     currentDir = res.dir,
                     files = res.items,
+                    pcId = info.pcId,
                     activeEndpoint = info.endpoint,
                     error = null
                 )
@@ -400,6 +400,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     loading = false,
                     showingQuickShares = true,
                     quickShares = items,
+                    pcId = info.pcId,
                     activeEndpoint = info.endpoint,
                     error = null
                 )
@@ -412,49 +413,25 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun downloadPcFile(item: PcFileItem) {
+    fun enqueueDownloads(files: List<PcFileItem>, quick: Boolean) {
+        val pc = _pcBrowserState.value.pcId
+        if (pc.isBlank() || files.isEmpty()) return
         viewModelScope.launch {
-            val endpoint = _pcBrowserState.value.activeEndpoint.ifBlank {
-                runCatching { app.apiClient.resolveEndpoint(settingsRepo.current()).endpoint }.getOrDefault("")
+            val batch = files.filterNot { it.isDir }.map { item ->
+                TransferTaskEntity(
+                    mediaKey = "download:$pc:$quick:${item.path}",
+                    contentUri = "", fileName = item.name, category = MediaCategory.SHARED,
+                    size = item.size, takenAtMs = 0, generationModified = 0,
+                    downloadKey = item.path, quickShare = quick, targetPcId = pc
+                )
             }
-            if (endpoint.isBlank()) {
-                _toastMessage.value = "无法连接电脑"
+            val added = taskDao.enqueueDownloads(batch)
+            if (added == 0) {
+                _toastMessage.value = "文件已在队列中，请在队列中继续或重试"
                 return@launch
             }
-            val result = app.pcDownloadManager.downloadToDownloads(
-                endpoint = endpoint,
-                key = item.path,
-                fileName = item.name,
-                expectedSize = item.size,
-                isQuickShare = false
-            )
-            _toastMessage.value = result.fold(
-                onSuccess = { "已下载至 $it" },
-                onFailure = { "下载失败：${it.message}" }
-            )
-        }
-    }
-
-    fun downloadPcQuickShare(item: PcQuickShareItem) {
-        viewModelScope.launch {
-            val endpoint = _pcBrowserState.value.activeEndpoint.ifBlank {
-                runCatching { app.apiClient.resolveEndpoint(settingsRepo.current()).endpoint }.getOrDefault("")
-            }
-            if (endpoint.isBlank()) {
-                _toastMessage.value = "无法连接电脑"
-                return@launch
-            }
-            val result = app.pcDownloadManager.downloadToDownloads(
-                endpoint = endpoint,
-                key = item.id,
-                fileName = item.name,
-                expectedSize = item.size,
-                isQuickShare = true
-            )
-            _toastMessage.value = result.fold(
-                onSuccess = { "已下载至 $it" },
-                onFailure = { "下载失败：${it.message}" }
-            )
+            val scheduled = TransferScheduler.start(app, settingsRepo.current().wifiOnly, 0, batch.sumOf { it.size })
+            _toastMessage.value = if (scheduled) "已加入 $added 个下载任务" else "任务已保存，请在队列中继续"
         }
     }
 
@@ -539,7 +516,8 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val cur = settingsRepo.current()
             taskDao.updateStatus(task.id, TaskStatus.QUEUED, null)
-            val scheduled = TransferScheduler.start(app, cur.wifiOnly, task.size)
+            val scheduled = if (task.downloadKey != null) TransferScheduler.start(app, cur.wifiOnly, 0, task.size)
+                else TransferScheduler.start(app, cur.wifiOnly, task.size)
             if (!scheduled) {
                 _toastMessage.value = "后台任务调度失败，请重试"
             }
@@ -548,7 +526,17 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun deleteTask(task: TransferTaskEntity) {
         viewModelScope.launch {
-            app.uploadEngine.cleanupSharedCacheIfNeeded(task)
+            if (task.downloadKey != null) {
+                try {
+                    withContext(Dispatchers.IO) { app.uploadEngine.downloads.discard(task) }
+                } catch (e: java.io.IOException) {
+                    _toastMessage.value = "无法清理未完成的下载"
+                    return@launch
+                } catch (e: SecurityException) {
+                    _toastMessage.value = "无法访问下载文件"
+                    return@launch
+                }
+            } else app.uploadEngine.cleanupSharedCacheIfNeeded(task)
             taskDao.deleteById(task.id)
         }
     }

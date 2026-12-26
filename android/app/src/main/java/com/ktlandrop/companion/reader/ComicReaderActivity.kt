@@ -96,6 +96,7 @@ class ComicReaderActivity : ComponentActivity() {
                 app = app,
                 endpoint = endpoint,
                 initialPath = initialPath,
+                pcId = intent.getStringExtra("pcId").orEmpty(),
                 onBack = { finish() }
             )
         }
@@ -118,11 +119,12 @@ class ComicReaderActivity : ComponentActivity() {
         private const val EXTRA_ENDPOINT = "extra_endpoint"
         private const val EXTRA_PATH = "extra_path"
 
-        fun launch(context: Context, endpoint: String, relPath: String) {
+        fun launch(context: Context, endpoint: String, relPath: String, pcId: String) {
             context.startActivity(
                 Intent(context, ComicReaderActivity::class.java).apply {
                     putExtra(EXTRA_ENDPOINT, endpoint)
                     putExtra(EXTRA_PATH, relPath)
+                    putExtra("pcId", pcId)
                 }
             )
         }
@@ -135,12 +137,15 @@ private fun ComicReaderScreen(
     app: KTLanDropApp,
     endpoint: String,
     initialPath: String,
+    pcId: String,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var currentPath by remember { mutableStateOf(initialPath) }
+    val shelf = remember { com.ktlandrop.companion.ui.Bookshelf(context, pcId) }
+    var chapterRequest by remember { mutableStateOf(0 to initialPath) }
+    var positioned by remember { mutableStateOf(false) }
     var comicInfo by remember { mutableStateOf<ComicInfoResult?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -150,21 +155,24 @@ private fun ComicReaderScreen(
     var targetStartPage by remember { mutableIntStateOf(0) }
     var firstLoad by remember { mutableStateOf(true) }
 
-    LaunchedEffect(currentPath) {
+    LaunchedEffect(chapterRequest) {
+        positioned = false
         loading = true
         error = null
         try {
-            var info = app.apiClient.getComicInfo(endpoint, currentPath)
+            var info = app.apiClient.getComicInfo(endpoint, chapterRequest.second)
             var startPage = 0
             if (firstLoad && info.series.isNotBlank()) {
                 firstLoad = false
-                val saved = runCatching { app.apiClient.getComicProgress(endpoint, info.series) }.getOrNull()
-                if (saved != null && saved.found && saved.path.isNotBlank()) {
-                    if (saved.path != info.current && info.chapters.any { it.path == saved.path }) {
-                        info = app.apiClient.getComicInfo(endpoint, saved.path)
-                        currentPath = saved.path
-                    }
-                    startPage = saved.page.coerceIn(0, (info.pageUrls.size - 1).coerceAtLeast(0))
+                val local = shelf.read(info.series)
+                isWebtoonMode = local?.optBoolean("webtoon", true) ?: true
+                val remote = runCatching { app.apiClient.getComicProgress(endpoint, info.series) }.getOrNull()
+                val saved = remote?.takeIf { it.found && it.path.isNotBlank() }
+                if (remote != null && remote.mode.isNotBlank()) isWebtoonMode = remote.mode != "page"
+                val resumePath = if (remote == null) local?.optString("path") else saved?.path
+                if (resumePath != null && (resumePath == info.current || info.chapters.any { it.path == resumePath })) {
+                    if (resumePath != info.current) info = app.apiClient.getComicInfo(endpoint, resumePath)
+                    startPage = (saved?.page ?: local?.optInt("page") ?: 0).coerceIn(0, info.pageUrls.lastIndex.coerceAtLeast(0))
                 }
             }
             targetStartPage = startPage
@@ -180,14 +188,15 @@ private fun ComicReaderScreen(
     val listState = rememberLazyListState()
     val pagerState = rememberPagerState(pageCount = { info?.pageUrls?.size ?: 0 })
 
-    LaunchedEffect(info, targetStartPage, isWebtoonMode) {
-        if (info != null && info.pageUrls.isNotEmpty()) {
+    LaunchedEffect(info, targetStartPage, isWebtoonMode, loading) {
+        if (!loading && info != null && info.pageUrls.isNotEmpty()) {
             val safe = targetStartPage.coerceIn(0, info.pageUrls.lastIndex)
             if (isWebtoonMode) {
                 listState.scrollToItem(safe)
             } else {
                 pagerState.scrollToPage(safe)
             }
+            positioned = true
         }
     }
 
@@ -199,10 +208,14 @@ private fun ComicReaderScreen(
         }
     }
 
+    var syncStatus by remember { mutableStateOf("等待同步") }
     // Auto-sync progress to PC (shared with iPad!)
-    LaunchedEffect(info?.series, info?.current, currentPage) {
-        if (info != null && info.series.isNotBlank() && info.current.isNotBlank()) {
-            app.apiClient.saveComicProgress(endpoint, info.series, info.current, currentPage)
+    LaunchedEffect(info, currentPage, positioned, isWebtoonMode) {
+        if (positioned && info != null && info.series.isNotBlank() && info.current.isNotBlank()) {
+            shelf.record(info, currentPage, endpoint, isWebtoonMode)
+            syncStatus = "同步中"
+            syncStatus = if (app.apiClient.saveComicProgress(endpoint, info.series, info.current, currentPage,
+                    info.pageUrls.size, isWebtoonMode)) "已同步到电脑" else "进度仅保存在本机"
         }
     }
 
@@ -316,12 +329,13 @@ private fun ComicReaderScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "第 ${currentPage + 1} / ${info.pageUrls.size} 页 · 进度已与电脑/iPad 同步",
+                                text = "第 ${currentPage + 1} / ${info.pageUrls.size} 页 · $syncStatus",
                                 color = Color.White.copy(alpha = 0.7f),
                                 fontSize = 11.sp
                             )
                         }
                         IconButton(onClick = {
+                            positioned = false
                             targetStartPage = currentPage
                             isWebtoonMode = !isWebtoonMode
                         }) {
@@ -370,7 +384,7 @@ private fun ComicReaderScreen(
                                 onClick = {
                                     if (chapterIdx > 0) {
                                         targetStartPage = 0
-                                        currentPath = info.chapters[chapterIdx - 1].path
+                                        chapterRequest = (chapterRequest.first + 1) to info.chapters[chapterIdx - 1].path
                                     }
                                 }
                             ) {
@@ -388,7 +402,7 @@ private fun ComicReaderScreen(
                                 onClick = {
                                     if (chapterIdx >= 0 && chapterIdx < info.chapters.lastIndex) {
                                         targetStartPage = 0
-                                        currentPath = info.chapters[chapterIdx + 1].path
+                                        chapterRequest = (chapterRequest.first + 1) to info.chapters[chapterIdx + 1].path
                                     }
                                 }
                             ) {
@@ -418,7 +432,7 @@ private fun ComicReaderScreen(
                                     showChaptersSheet = false
                                     showHud = false
                                     targetStartPage = 0
-                                    currentPath = ch.path
+                                    chapterRequest = (chapterRequest.first + 1) to ch.path
                                 }
                                 .padding(vertical = 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween

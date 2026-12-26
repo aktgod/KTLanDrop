@@ -20,16 +20,16 @@ interface SyncedMediaDao {
 
 @Dao
 interface TransferTaskDao {
-    @Query("SELECT * FROM transfer_tasks ORDER BY CASE status WHEN 'uploading' THEN 0 WHEN 'hashing' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END, updatedAtMs DESC")
+    @Query("SELECT * FROM transfer_tasks ORDER BY CASE status WHEN 'downloading' THEN 0 WHEN 'uploading' THEN 0 WHEN 'hashing' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END, updatedAtMs DESC")
     fun observeAll(): Flow<List<TransferTaskEntity>>
 
-    @Query("SELECT * FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading') ORDER BY id ASC LIMIT 1")
+    @Query("SELECT * FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading', 'downloading') ORDER BY id ASC LIMIT 1")
     suspend fun nextPending(): TransferTaskEntity?
 
-    @Query("SELECT COUNT(*) FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading')")
+    @Query("SELECT COUNT(*) FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading', 'downloading')")
     fun observeActiveCount(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading')")
+    @Query("SELECT COUNT(*) FROM transfer_tasks WHERE status IN ('queued', 'hashing', 'uploading', 'downloading')")
     suspend fun countActive(): Int
 
     @Query("SELECT * FROM transfer_tasks")
@@ -73,7 +73,7 @@ interface TransferTaskDao {
     @Query("UPDATE transfer_tasks SET status = 'queued', errorMessage = NULL, updatedAtMs = :now WHERE status IN ('failed', 'paused')")
     suspend fun requeueFailedAndPaused(now: Long = System.currentTimeMillis())
 
-    @Query("UPDATE transfer_tasks SET status = 'paused', updatedAtMs = :now WHERE status IN ('queued', 'hashing', 'uploading')")
+    @Query("UPDATE transfer_tasks SET status = 'paused', updatedAtMs = :now WHERE status IN ('queued', 'hashing', 'uploading', 'downloading')")
     suspend fun pauseAllActive(now: Long = System.currentTimeMillis())
 
     @Query("DELETE FROM transfer_tasks WHERE status IN ('completed', 'duplicate')")
@@ -81,6 +81,20 @@ interface TransferTaskDao {
 
     @Query("UPDATE transfer_tasks SET sha256 = NULL, uploadId = NULL, receivedBytes = 0, status = 'failed', errorMessage = :error, updatedAtMs = :now WHERE id = :id")
     suspend fun resetAfterCorruption(id: Long, error: String, now: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_tasks SET contentUri = :uri, receivedBytes = 0 WHERE id = :id")
+    suspend fun attachDownload(id: Long, uri: String)
+
+    @androidx.room.Transaction
+    suspend fun enqueueDownloads(batch: List<TransferTaskEntity>): Int {
+        var added = 0
+        for (task in batch) {
+            val old = findByMediaKey(task.mediaKey)
+            if (old?.status == TaskStatus.COMPLETED) deleteById(old.id)
+            if (insertIgnore(task) != -1L) added++
+        }
+        return added
+    }
 
     @Query("DELETE FROM transfer_tasks WHERE id = :id")
     suspend fun deleteById(id: Long)

@@ -19,12 +19,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.isActive
 
 object TransferScheduler {
     const val JOB_ID = 888901
     const val NOTIFICATION_ID = 888902
 
-    fun start(context: Context, wifiOnly: Boolean, estimatedBytes: Long = 10L * 1024 * 1024): Boolean {
+    fun start(context: Context, wifiOnly: Boolean, estimatedBytes: Long = 10L * 1024 * 1024, downloadBytes: Long = 0): Boolean {
+        val engine = (context.applicationContext as KTLanDropApp).uploadEngine
+        // A running worker reads newly committed rows on the next loop iteration.
+        if (engine.state.value.isRunning && !engine.isPauseRequested()) return true
         val scheduler = context.getSystemService(JobScheduler::class.java)
         val component = ComponentName(context, TransferJobService::class.java)
         val networkType = if (wifiOnly) {
@@ -35,7 +41,7 @@ object TransferScheduler {
         val builder = JobInfo.Builder(JOB_ID, component)
             .setUserInitiated(true)
             .setRequiredNetworkType(networkType)
-            .setEstimatedNetworkBytes(0L, estimatedBytes.coerceAtLeast(1024L * 1024L))
+            .setEstimatedNetworkBytes(downloadBytes, estimatedBytes.coerceAtLeast(0L))
         return runCatching {
             scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
         }.getOrDefault(false)
@@ -54,13 +60,11 @@ class TransferJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var runningJob: Job? = null
 
-    @Volatile
-    private var stoppedBySystem = false
+    private companion object { val queueLock = Mutex() }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        stoppedBySystem = false
         val app = application as KTLanDropApp
-        val initialNotification = buildNotification("KTLanDrop 备份", "正在准备传输队列...", 0, 0)
+        val initialNotification = buildNotification("KTLanDrop 传输", "正在准备传输队列...", 0, 0)
         setNotification(
             params,
             TransferScheduler.NOTIFICATION_ID,
@@ -71,46 +75,48 @@ class TransferJobService : JobService() {
         val nm = getSystemService(NotificationManager::class.java)
         runningJob?.cancel()
         runningJob = scope.launch {
-            try {
-                app.uploadEngine.runQueue { title, text, progress, max ->
+            queueLock.withLock {
+                try {
+                    app.uploadEngine.runQueue { title, text, progress, max ->
+                        runCatching {
+                            nm.notify(
+                                TransferScheduler.NOTIFICATION_ID,
+                                buildNotification(title, text, progress, max)
+                            )
+                        }
+                    }
+                    val finalState = app.uploadEngine.state.value
                     runCatching {
                         nm.notify(
                             TransferScheduler.NOTIFICATION_ID,
-                            buildNotification(title, text, progress, max)
+                            buildNotification(
+                                "KTLanDrop 传输",
+                                finalState.lastError ?: finalState.statusText,
+                                0,
+                                0,
+                                ongoing = false
+                            )
                         )
                     }
-                }
-                val finalState = app.uploadEngine.state.value
-                runCatching {
-                    nm.notify(
-                        TransferScheduler.NOTIFICATION_ID,
-                        buildNotification(
-                            "KTLanDrop 备份",
-                            finalState.lastError ?: finalState.statusText,
-                            0,
-                            0,
-                            ongoing = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    runCatching {
+                        nm.notify(
+                            TransferScheduler.NOTIFICATION_ID,
+                            buildNotification(
+                                "KTLanDrop 传输出错",
+                                t.message ?: "后台传输异常中断",
+                                0,
+                                0,
+                                ongoing = false
+                            )
                         )
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                runCatching {
-                    nm.notify(
-                        TransferScheduler.NOTIFICATION_ID,
-                        buildNotification(
-                            "KTLanDrop 备份出错",
-                            t.message ?: "后台传输异常中断",
-                            0,
-                            0,
-                            ongoing = false
-                        )
-                    )
-                }
-            } finally {
-                if (!stoppedBySystem) {
-                    runCatching { jobFinished(params, false) }
+                    }
+                } finally {
+                    if (isActive) {
+                        runCatching { jobFinished(params, false) }
+                    }
                 }
             }
         }
@@ -118,11 +124,10 @@ class TransferJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        stoppedBySystem = true
         val app = application as KTLanDropApp
         val userPaused = app.uploadEngine.isPauseRequested()
-        app.uploadEngine.requestPause()
         runningJob?.cancel()
+        app.uploadEngine.downloads.interrupt()
         // Reschedule automatically if system stopped the job (e.g. transient network change) and user did not pause
         return !userPaused
     }

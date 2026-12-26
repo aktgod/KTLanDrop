@@ -48,6 +48,7 @@ class UploadEngine(
     private val database: CompanionDatabase,
     private val apiClient: CompanionApiClient
 ) {
+    val downloads = PcDownloadManager(context, apiClient, database.transferTaskDao())
     private val _state = MutableStateFlow(TransferRuntimeState())
     val state: StateFlow<TransferRuntimeState> = _state.asStateFlow()
 
@@ -58,6 +59,7 @@ class UploadEngine(
 
     fun requestPause() {
         cancelRequested = true
+        downloads.interrupt()
     }
 
     suspend fun runQueue(onProgressNotification: (title: String, text: String, progress: Int, max: Int) -> Unit) =
@@ -75,9 +77,6 @@ class UploadEngine(
                     throw IOException("当前已开启「仅 Wi-Fi 同步」，请连接 Wi-Fi 后继续")
                 }
                 activeInfo = apiClient.resolveEndpoint(settings)
-                if (!activeInfo.receiveConfigured || activeInfo.libraryId.isBlank()) {
-                    throw IOException("电脑端未配置接收目录，请先在电脑端设置接收目录")
-                }
                 settingsRepository.updateLastPcInfo(
                     pcId = activeInfo.pcId,
                     pcName = activeInfo.pcName,
@@ -122,6 +121,20 @@ class UploadEngine(
                     }
 
                     try {
+                        if (task.downloadKey != null) {
+                            fun update(bytes: Long, speed: Long) {
+                                val text = if (bytes > 0 && speed == 0L) "校验续传位置：${task.fileName}" else "下载中：${task.fileName}"
+                                _state.value = TransferRuntimeState(true, endpointLabel, task.fileName, bytes, task.size, speed, text)
+                                onProgressNotification("KTLanDrop 下载", text,
+                                    (bytes.toDouble() * 100 / task.size.coerceAtLeast(1)).toInt(), 100)
+                            }
+                            update(task.receivedBytes, 0)
+                            downloads.download(task, activeInfo.endpoint, ::update)
+                            continue
+                        }
+                        if (!activeInfo.receiveConfigured || activeInfo.libraryId.isBlank()) {
+                            throw IOException("电脑端未配置接收目录")
+                        }
                         activeInfo = processSingleTask(
                             task = task,
                             initialInfo = activeInfo,
@@ -159,6 +172,10 @@ class UploadEngine(
                         failedCount++
                     }
                 }
+            } catch (e: CancellationException) {
+                haltedWithError = true
+                _state.value = TransferRuntimeState(statusText = if (cancelRequested) "已暂停" else "等待恢复")
+                throw e
             } finally {
                 if (cancelRequested) {
                     withContext(NonCancellable) {

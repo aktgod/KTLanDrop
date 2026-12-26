@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [SyncedMediaEntity::class, TransferTaskEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class CompanionDatabase : RoomDatabase() {
@@ -24,7 +24,12 @@ abstract class CompanionDatabase : RoomDatabase() {
                     context.applicationContext,
                     CompanionDatabase::class.java,
                     "ktlandrop_companion.db"
-                ).build().also { instance = it }
+                ).addMigrations(object : androidx.room.migration.Migration(1, 2) {
+                    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN downloadKey TEXT")
+                        db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN quickShare INTEGER NOT NULL DEFAULT 0")
+                    }
+                }).build().also { instance = it }
             }
         }
     }

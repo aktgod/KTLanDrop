@@ -8,54 +8,60 @@ namespace KTLanDrop
 {
     public static class ComicProgressStore
     {
-        private sealed class Progress
+        public sealed class Progress
         {
             public string Path { get; set; }
             public int Page { get; set; }
+            public int Total { get; set; }
+            public long Last { get; set; }
+            public string Mode { get; set; }
+            public bool Favorite { get; set; }
         }
 
         private static readonly object Sync = new object();
         private static readonly string StorePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "KTLanDrop", "comic_progress.json");
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer { MaxJsonLength = 16777216 };
         private static Dictionary<string, Progress> _entries;
 
-        public static bool GetProgress(string series, out string chapterPath, out int page)
+        public static Dictionary<string, Progress> Snapshot(string prefix)
         {
             lock (Sync)
             {
                 EnsureLoaded();
-                Progress progress;
-                if (series != null && _entries.TryGetValue(series, out progress) && progress != null)
-                {
-                    chapterPath = progress.Path ?? "";
-                    page = progress.Page;
-                    return true;
-                }
-
-                chapterPath = "";
-                page = 0;
-                return false;
+                var result = new Dictionary<string, Progress>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in _entries)
+                    if (item.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && item.Value != null)
+                        result[item.Key.Substring(prefix.Length)] = item.Value;
+                return result;
             }
         }
 
-        public static void SaveProgress(string series, string chapterPath, int page)
+        public static Progress Read(string key)
         {
-            if (string.IsNullOrEmpty(series)) throw new ArgumentException("Missing series.", "series");
-            if (chapterPath == null) throw new ArgumentNullException("chapterPath");
-            if (page < 0) throw new ArgumentOutOfRangeException("page");
-
             lock (Sync)
             {
                 EnsureLoaded();
-                Progress current;
-                if (_entries.TryGetValue(series, out current) && current != null
-                    && current.Path == chapterPath && current.Page == page) return;
+                Progress value;
+                return _entries.TryGetValue(key, out value) && value != null ? value : new Progress();
+            }
+        }
 
-                Dictionary<string, Progress> updated = new Dictionary<string, Progress>(
-                    _entries, StringComparer.OrdinalIgnoreCase);
-                updated[series] = new Progress { Path = chapterPath, Page = page };
+        // Replace immutable snapshots so a star change never resets a concurrent page update.
+        public static void Update(string key, string path, int page, int total, string mode, bool? favorite)
+        {
+            lock (Sync)
+            {
+                Progress old = Read(key);
+                long now = (DateTime.UtcNow.Ticks - 621355968000000000L) / TimeSpan.TicksPerMillisecond;
+                var updated = new Dictionary<string, Progress>(_entries, StringComparer.OrdinalIgnoreCase);
+                updated[key] = new Progress {
+                    Path = path ?? old.Path, Page = path == null ? old.Page : page,
+                    Total = total > 0 ? total : (path == null || path == old.Path ? old.Total : 0),
+                    Last = path == null ? old.Last : now, Mode = mode ?? old.Mode,
+                    Favorite = favorite ?? old.Favorite
+                };
 
                 string directory = Path.GetDirectoryName(StorePath);
                 Directory.CreateDirectory(directory);

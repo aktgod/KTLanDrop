@@ -26,17 +26,13 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -45,10 +41,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ktlandrop.companion.network.PcFileItem
-import com.ktlandrop.companion.network.PcQuickShareItem
-import com.ktlandrop.companion.transfer.PcDownloadState
+import androidx.compose.runtime.*
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
+import androidx.activity.compose.BackHandler
 
-private val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "m4v", "avi", "ts")
+internal val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "m4v", "avi", "ts")
 private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
 private val COMIC_EXTS = setOf("zip", "cbz")
 private val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus")
@@ -58,15 +56,30 @@ private fun extOf(name: String): String = name.substringAfterLast('.', "").lower
 @Composable
 fun PcFilesScreen(
     browserState: PcBrowserState,
-    downloadState: PcDownloadState,
     onLoadDirectory: (String) -> Unit,
     onLoadQuickShares: () -> Unit,
     onOpenVideo: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
     onOpenComic: (endpoint: String, relPath: String) -> Unit,
     onOpenImage: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
-    onDownloadFile: (PcFileItem) -> Unit,
-    onDownloadQuickShare: (PcQuickShareItem) -> Unit
+    onDownload: (List<PcFileItem>, Boolean) -> Unit
 ) {
+    val quick = browserState.showingQuickShares
+    val files = remember(browserState) {
+        if (quick) browserState.quickShares.map { PcFileItem(it.name, it.id, false, it.size) }
+        else browserState.files.filterNot { it.isDir }
+    }
+    var selecting by remember(browserState) { mutableStateOf(false) }
+    val selected = remember(browserState) { mutableStateMapOf<String, Boolean>() }
+    var shelf by remember { mutableStateOf(false) }
+    BackHandler(enabled = selecting || shelf) {
+        selecting = false
+        shelf = false
+        selected.clear()
+    }
+    if (shelf) {
+        BookshelfScreen(browserState, onBack = { shelf = false }, open = onOpenComic)
+        return
+    }
     LaunchedEffect(Unit) {
         if (browserState.files.isEmpty() && browserState.quickShares.isEmpty() && !browserState.loading) {
             onLoadDirectory("")
@@ -115,55 +128,29 @@ fun PcFilesScreen(
             }
         }
 
-        // Download progress banner
-        if (downloadState.isDownloading || downloadState.statusText.isNotBlank() || downloadState.error != null) {
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = downloadState.error ?: downloadState.statusText,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (downloadState.error != null) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (downloadState.isDownloading && downloadState.speedBytesPerSec > 0L) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "${formatBytes(downloadState.speedBytesPerSec)}/s",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                    if (downloadState.isDownloading) {
-                        Spacer(Modifier.height(6.dp))
-                        if (downloadState.totalBytes > 0L) {
-                            val progress = (downloadState.downloadedBytes.toFloat() /
-                                downloadState.totalBytes.toFloat()).coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (selecting) {
+                TextButton(onClick = { selecting = false; selected.clear() }) { Text("取消") }
+                TextButton(onClick = {
+                    if (selected.size == files.size) selected.clear()
+                    else files.forEach { selected[it.path] = true }
+                }) { Text(if (selected.size == files.size) "取消全选" else "全选") }
+                Spacer(Modifier.weight(1f))
+                FilledTonalButton(enabled = selected.isNotEmpty(), onClick = {
+                    onDownload(files.filter { it.path in selected }, quick)
+                    selecting = false
+                    selected.clear()
+                }) { Text("下载 · ${selected.size}") }
+            } else {
+                FilledTonalButton(enabled = browserState.pcId.isNotBlank(), onClick = { shelf = true },
+                    modifier = Modifier.height(48.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("我的书架")
                 }
+                Spacer(Modifier.weight(1f))
+                TextButton(enabled = files.isNotEmpty() && !browserState.loading && browserState.error == null,
+                    onClick = { selecting = true }) { Text("批量下载") }
             }
         }
 
@@ -230,16 +217,18 @@ fun PcFilesScreen(
                                 icon = iconFor(false, ext),
                                 iconTint = tintFor(false, ext),
                                 isDir = false,
+                                selection = if (selecting) selected else null,
+                                itemKey = item.id,
                                 onPrimaryClick = {
                                     when {
                                         ep.isNotBlank() && (ext in VIDEO_EXTS || ext in AUDIO_EXTS) ->
                                             onOpenVideo(ep, item.id, item.name, true)
                                         ep.isNotBlank() && ext in IMAGE_EXTS ->
                                             onOpenImage(ep, item.id, item.name, true)
-                                        else -> onDownloadQuickShare(item)
+                                        else -> onDownload(listOf(PcFileItem(item.name, item.id, false, item.size)), true)
                                     }
                                 },
-                                onDownloadClick = { onDownloadQuickShare(item) }
+                                onDownloadClick = { onDownload(listOf(PcFileItem(item.name, item.id, false, item.size)), true) }
                             )
                         }
                     }
@@ -264,6 +253,8 @@ fun PcFilesScreen(
                                 icon = iconFor(item.isDir, ext),
                                 iconTint = tintFor(item.isDir, ext),
                                 isDir = item.isDir,
+                                selection = if (selecting) selected else null,
+                                itemKey = item.path,
                                 onPrimaryClick = {
                                     when {
                                         item.isDir -> onLoadDirectory(item.path)
@@ -272,10 +263,10 @@ fun PcFilesScreen(
                                             onOpenVideo(ep, item.path, item.name, false)
                                         ep.isNotBlank() && ext in IMAGE_EXTS ->
                                             onOpenImage(ep, item.path, item.name, false)
-                                        else -> onDownloadFile(item)
+                                        else -> onDownload(listOf(item), false)
                                     }
                                 },
-                                onDownloadClick = { onDownloadFile(item) }
+                                onDownloadClick = { onDownload(listOf(item), false) }
                             )
                         }
                     }
@@ -322,6 +313,8 @@ private fun PcItemRow(
     icon: ImageVector,
     iconTint: Color,
     isDir: Boolean,
+    selection: MutableMap<String, Boolean>?,
+    itemKey: String,
     onPrimaryClick: () -> Unit,
     onDownloadClick: () -> Unit
 ) {
@@ -329,7 +322,10 @@ private fun PcItemRow(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPrimaryClick)
+            .clickable(enabled = selection == null || !isDir) {
+                if (selection == null) onPrimaryClick()
+                else if (selection.remove(itemKey) == null) selection[itemKey] = true
+            }
     ) {
         Row(
             modifier = Modifier
@@ -357,7 +353,9 @@ private fun PcItemRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (!isDir) {
+            if (!isDir && selection != null) {
+                Checkbox(checked = itemKey in selection, onCheckedChange = null)
+            } else if (!isDir) {
                 IconButton(onClick = onDownloadClick) {
                     Icon(
                         imageVector = Icons.Rounded.Download,

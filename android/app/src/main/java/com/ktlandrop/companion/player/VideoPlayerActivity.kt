@@ -75,6 +75,8 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+data class Episode(val url: String, val title: String, val identity: String)
+
 class VideoPlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,10 +91,12 @@ class VideoPlayerActivity : ComponentActivity() {
             return
         }
 
+        val fallback = Episode(url, title, intent.getStringExtra("identity") ?: url)
+        val playlist = lastPlaylist.takeIf { it.contains(fallback) } ?: listOf(fallback)
         setContent {
             VideoPlayerScreen(
-                url = url,
-                title = title,
+                playlist = playlist,
+                startIndex = playlist.indexOf(fallback),
                 onBack = { finish() },
                 onToggleOrientation = {
                     requestedOrientation = if (
@@ -124,11 +128,18 @@ class VideoPlayerActivity : ComponentActivity() {
         private const val EXTRA_URL = "extra_url"
         private const val EXTRA_TITLE = "extra_title"
 
-        fun launch(context: Context, url: String, title: String) {
+        // Keep large directory listings out of the activity Intent.
+        private var lastPlaylist = emptyList<Episode>()
+
+        fun launch(context: Context, selected: Episode, episodes: List<Episode>) {
+            val sorter = android.icu.text.Collator.getInstance() as android.icu.text.RuleBasedCollator
+            sorter.setNumericCollation(true)
+            lastPlaylist = episodes.sortedWith { a, b -> sorter.compare(a.title, b.title) }
             context.startActivity(
                 Intent(context, VideoPlayerActivity::class.java).apply {
-                    putExtra(EXTRA_URL, url)
-                    putExtra(EXTRA_TITLE, title)
+                    putExtra(EXTRA_URL, selected.url)
+                    putExtra(EXTRA_TITLE, selected.title)
+                    putExtra("identity", selected.identity)
                 }
             )
         }
@@ -139,8 +150,8 @@ private enum class DragMode { NONE, SEEK, BRIGHTNESS, VOLUME }
 
 @Composable
 private fun VideoPlayerScreen(
-    url: String,
-    title: String,
+    playlist: List<Episode>,
+    startIndex: Int,
     onBack: () -> Unit,
     onToggleOrientation: () -> Unit
 ) {
@@ -148,9 +159,21 @@ private fun VideoPlayerScreen(
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(AudioManager::class.java) }
 
+    val history = remember { context.getSharedPreferences("playback", Context.MODE_PRIVATE) }
+    var index by remember { mutableStateOf(startIndex) }
+    fun storePosition(item: Int, position: Long, duration: Long) {
+        val key = playlist.getOrNull(item)?.identity ?: return
+        if (duration <= 0) return
+        val editor = history.edit()
+        if (position < 1000 || duration - position <= minOf(3000, duration / 20)) editor.remove(key)
+        else editor.putLong(key, position)
+        editor.apply()
+    }
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(url))
+            val resume = history.getLong(playlist[startIndex].identity, 0)
+            setMediaItems(playlist.map { MediaItem.fromUri(it.url) }, startIndex, resume)
+            if (resume > 0) android.widget.Toast.makeText(context, "从 ${formatMs(resume)} 继续播放", android.widget.Toast.LENGTH_SHORT).show()
             prepare()
             playWhenReady = true
         }
@@ -167,19 +190,38 @@ private fun VideoPlayerScreen(
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
     var isUserScrubbing by remember { mutableStateOf(false) }
 
+    fun saveCurrent() = storePosition(exoPlayer.currentMediaItemIndex, exoPlayer.currentPosition, exoPlayer.duration)
+    fun goTo(next: Int) {
+        saveCurrent()
+        exoPlayer.seekTo(next, history.getLong(playlist[next].identity, 0))
+        exoPlayer.play()
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing) saveCurrent()
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    history.edit().remove(playlist[index].identity).apply()
+                }
+                index = exoPlayer.currentMediaItemIndex
+                currentPosMs = exoPlayer.currentPosition
+                durationMs = exoPlayer.duration.coerceAtLeast(0L)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) history.edit().remove(playlist[index].identity).apply()
                 isBuffering = state == Player.STATE_BUFFERING
                 if (exoPlayer.duration > 0L) durationMs = exoPlayer.duration
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            saveCurrent()
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
@@ -192,6 +234,13 @@ private fun VideoPlayerScreen(
                 if (exoPlayer.duration > 0L) durationMs = exoPlayer.duration
             }
             delay(300L)
+        }
+    }
+
+    LaunchedEffect(exoPlayer, isPlaying) {
+        while (isPlaying) {
+            delay(5000)
+            saveCurrent()
         }
     }
 
@@ -401,7 +450,7 @@ private fun VideoPlayerScreen(
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
                     }
                     Text(
-                        text = title,
+                        text = playlist[index].title,
                         color = Color.White,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -458,7 +507,8 @@ private fun VideoPlayerScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                if (exoPlayer.playbackState == Player.STATE_ENDED) goTo(0)
+                                else if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                             }) {
                                 Icon(
                                     imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -472,11 +522,17 @@ private fun VideoPlayerScreen(
                                 fontSize = 12.sp
                             )
                         }
-                        Text(
-                            text = "长按2x · 左右滑进度 · 上下滑亮度/音量",
-                            color = Color.White.copy(alpha = 0.7f),
-                            fontSize = 11.sp
-                        )
+                        if (playlist.size > 1) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(enabled = index > 0, onClick = { goTo(index - 1) }) {
+                                    Text("上一集", color = if (index > 0) Color.White else Color.Gray)
+                                }
+                                Text("${index + 1}/${playlist.size}", color = Color.White, fontSize = 11.sp)
+                                TextButton(enabled = index < playlist.lastIndex, onClick = { goTo(index + 1) }) {
+                                    Text("下一集", color = if (index < playlist.lastIndex) Color.White else Color.Gray)
+                                }
+                            }
+                        }
                     }
                 }
             }
