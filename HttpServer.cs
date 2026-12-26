@@ -47,7 +47,13 @@ namespace KTLanDrop
         private readonly List<ChatMessage> _messages = new List<ChatMessage>();
         private long _nextMsgId = 1;
 
-        public string ShareRoot { get; set; }
+        internal readonly StudyRecycle Recycle = new StudyRecycle();
+        private string shareRootPath;
+        public string ShareRoot
+        {
+            get { return shareRootPath; }
+            set { Recycle.Disable(); shareRootPath = value; }
+        }
         public string ReceiveRoot { get; set; }
         public int Port { get; private set; }
         public string SessionId { get; private set; }
@@ -98,6 +104,7 @@ namespace KTLanDrop
         {
             lock (_connectionLock)
             {
+                Recycle.Disable();
                 _running = false;
                 _phoneLink = null;
                 if (_listener != null)
@@ -256,6 +263,7 @@ namespace KTLanDrop
             public string Range;
             public bool HasIfRange;
             public string PrefixDigest;
+            public string RecycleCode;
             public byte[] Buffer;
             public int BodyStart;
             public int BufferedLength;
@@ -358,6 +366,8 @@ namespace KTLanDrop
                     request.Range = request.Range == null ? value : request.Range + "," + value;
                 else if (name.Equals("X-KT-Prefix-SHA256", StringComparison.OrdinalIgnoreCase))
                     request.PrefixDigest = value;
+                else if (name.Equals("X-KT-Recycle-Code", StringComparison.OrdinalIgnoreCase))
+                    request.RecycleCode = value;
                 else if (name.Equals("If-Range", StringComparison.OrdinalIgnoreCase))
                     request.HasIfRange = true;
             }
@@ -375,7 +385,9 @@ namespace KTLanDrop
             // No representation validators are advertised. Fall back to the full file on If-Range.
             string range = request.HasIfRange ? null : request.Range;
 
-            if (path.StartsWith("/api/companion/", StringComparison.Ordinal))
+            if (post && path == "/api/companion/recycle")
+                HandleRecycle(stream, request);
+            else if (path.StartsWith("/api/companion/", StringComparison.Ordinal))
                 HandleCompanion(client, stream, request, path, query);
             else if (get && path == "/")
                 SendText(stream, 200, "OK", "text/html; charset=utf-8", WebUi.Html);
@@ -563,6 +575,20 @@ namespace KTLanDrop
             return new { ok = true, active = true, expiresInSeconds = PhoneLinkTtl, observedIp };
         }
 
+        private void HandleRecycle(NetworkStream stream, Request request)
+        {
+            string body = ReadTextBody(stream, request, 8192);
+            if (body == null || String.IsNullOrEmpty(request.RecycleCode))
+            {
+                SendJsonError(stream, 403, "Forbidden", "Authorization required");
+                return;
+            }
+            int result = Recycle.Execute(() => ShareRoot, request.RecycleCode,
+                GetQueryParam(body, "path"), GetQueryParam(body, "revision"));
+            if (result == 200) SendText(stream, 200, "OK", JsonType, "{\"ok\":true}");
+            else SendJsonError(stream, result, "Recycle rejected", "Recycle rejected");
+        }
+
         private void HandleListFiles(NetworkStream stream, string relDir)
         {
             string shareRoot = ShareRoot;
@@ -591,7 +617,9 @@ namespace KTLanDrop
                 }
                 foreach (FileInfo file in directory.GetFiles())
                 {
-                    if (IsVisible(file)) AppendFileItem(items, file.Name, prefix, false, file.Length);
+                    if (IsVisible(file)) AppendFileItem(items, file.Name, prefix, false, file.Length,
+                        StudyRecycle.InStudy(shareRoot) && (file.Attributes & (FileAttributes.System | FileAttributes.ReadOnly)) == 0
+                            ? StudyRecycle.Revision(file) : null);
                 }
             }
             catch (IOException) { }
@@ -607,13 +635,15 @@ namespace KTLanDrop
                 && !item.Name.StartsWith(".", StringComparison.Ordinal);
         }
 
-        private static void AppendFileItem(StringBuilder items, string name, string prefix, bool isDirectory, long size)
+        private static void AppendFileItem(StringBuilder items, string name, string prefix, bool isDirectory, long size, string revision = null)
         {
             if (items.Length > 0) items.Append(',');
             items.Append("{\"name\":\"").Append(JsonEscape(name))
                 .Append("\",\"path\":\"").Append(JsonEscape(prefix + name))
                 .Append("\",\"isDir\":").Append(isDirectory ? "true" : "false")
-                .Append(",\"size\":").Append(size).Append('}');
+                .Append(",\"size\":").Append(size);
+            if (revision != null) items.Append(",\"recycleRevision\":\"").Append(revision).Append('"');
+            items.Append('}');
         }
 
         private void SendQuickShares(NetworkStream stream)

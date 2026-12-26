@@ -293,6 +293,10 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                         val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
                         ImageViewerActivity.launch(context, url, title)
                     },
+                    recycling = viewModel.recycling.collectAsStateWithLifecycle().value,
+                    authorized = viewModel.authorizedEndpoint.collectAsStateWithLifecycle().value ==
+                        pcBrowserState.pcId + "|" + pcBrowserState.activeEndpoint,
+                    onRecycle = viewModel::recyclePcFile,
                     onDownload = viewModel::enqueueDownloads
                 )
                 2 -> QueueScreen(

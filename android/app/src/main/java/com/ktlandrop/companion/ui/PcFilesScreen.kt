@@ -19,6 +19,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
@@ -61,6 +70,9 @@ fun PcFilesScreen(
     onOpenVideo: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
     onOpenComic: (endpoint: String, relPath: String) -> Unit,
     onOpenImage: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
+    recycling: Boolean,
+    authorized: Boolean,
+    onRecycle: (PcFileItem, String) -> Unit,
     onDownload: (List<PcFileItem>, Boolean) -> Unit
 ) {
     val quick = browserState.showingQuickShares
@@ -70,6 +82,36 @@ fun PcFilesScreen(
     }
     var selecting by remember(browserState) { mutableStateOf(false) }
     val selected = remember(browserState) { mutableStateMapOf<String, Boolean>() }
+    var pending by remember(browserState) { mutableStateOf<PcFileItem?>(null) }
+    pending?.let { file ->
+        var code by remember(file) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("移入电脑回收站？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(file.path, style = MaterialTheme.typography.titleMedium)
+                    Text("${formatBytes(file.size)} · 可在 Windows 回收站还原，手机上的副本不受影响。")
+                    if (!authorized) {
+                        Text("右键电脑托盘 KTLanDrop 图标，选择「手机回收文件 · 获取操作码」。仅在可信网络使用。")
+                        OutlinedTextField(value = code,
+                            onValueChange = { code = it.filter { c -> c in '0'..'9' }.take(8) },
+                            label = { Text("8 位操作码") }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !recycling && (authorized || code.length == 8), onClick = {
+                    pending = null
+                    onRecycle(file, code)
+                }) { Text("移入回收站", color = if (authorized || code.length == 8) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant) }
+            },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text("取消") } }
+        )
+    }
     var shelf by remember { mutableStateOf(false) }
     BackHandler(enabled = selecting || shelf) {
         selecting = false
@@ -255,6 +297,8 @@ fun PcFilesScreen(
                                 isDir = item.isDir,
                                 selection = if (selecting) selected else null,
                                 itemKey = item.path,
+                                onRecycleClick = if (!item.isDir && !browserState.loading && !recycling &&
+                                    item.recycleRevision.isNotEmpty()) ({ pending = item }) else null,
                                 onPrimaryClick = {
                                     when {
                                         item.isDir -> onLoadDirectory(item.path)
@@ -316,6 +360,7 @@ private fun PcItemRow(
     selection: MutableMap<String, Boolean>?,
     itemKey: String,
     onPrimaryClick: () -> Unit,
+    onRecycleClick: (() -> Unit)? = null,
     onDownloadClick: () -> Unit
 ) {
     Card(
@@ -356,6 +401,20 @@ private fun PcItemRow(
             if (!isDir && selection != null) {
                 Checkbox(checked = itemKey in selection, onCheckedChange = null)
             } else if (!isDir) {
+                if (onRecycleClick != null) {
+                    var menu by remember(itemKey) { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { menu = true }) {
+                            Icon(Icons.Rounded.MoreVert, "更多文件操作")
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("移入电脑回收站", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null) },
+                                onClick = { menu = false; onRecycleClick() })
+                        }
+                    }
+                }
                 IconButton(onClick = onDownloadClick) {
                     Icon(
                         imageVector = Icons.Rounded.Download,

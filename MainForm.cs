@@ -956,6 +956,20 @@ namespace KTLanDrop
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("显示主界面", null, (s, e) => RestoreFromTray());
             menu.Items.Add("复制访问网址", null, (s, e) => { if (!string.IsNullOrEmpty(_txtUrl.Text)) Clipboard.SetText(_txtUrl.Text); });
+            menu.Items.Add("手机回收文件 · 获取操作码", null, (s, e) =>
+            {
+                if (_server == null || !StudyRecycle.InStudy(_server.ShareRoot))
+                {
+                    MessageBox.Show(@"请先启动服务并共享 E:\study 或其子目录。", "手机回收文件");
+                    return;
+                }
+                MessageBox.Show("操作码：" + _server.Recycle.Enable()
+                    + "\n\n30 分钟内有效，重新获取将替换旧码。\n仅在可信网络使用，请勿向他人透露。", "手机回收文件");
+            });
+            menu.Items.Add("手机回收文件 · 撤销授权", null, (s, e) =>
+            {
+                if (_server != null) _server.Recycle.Disable();
+            });
             menu.Items.Add("设置与工具...", null, (s, e) => { RestoreFromTray(); OpenSettingsDialog(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出 KTLanDrop", null, (s, e) => Close());

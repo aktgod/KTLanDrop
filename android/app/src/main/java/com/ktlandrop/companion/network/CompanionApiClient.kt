@@ -42,7 +42,8 @@ data class PcFileItem(
     val name: String,
     val path: String,
     val isDir: Boolean,
-    val size: Long
+    val size: Long,
+    val recycleRevision: String = ""
 )
 
 data class PcFileListResult(
@@ -413,6 +414,26 @@ class CompanionApiClient {
         runCatching { probeClient.newCall(req).execute().use { } }
     }
 
+    private val recycleClient = transferClient.newBuilder()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+
+    suspend fun recyclePcFile(endpoint: String, item: PcFileItem, code: String) = withContext(Dispatchers.IO) {
+        require(!item.isDir && item.recycleRevision.isNotEmpty())
+        val body = okhttp3.FormBody.Builder().add("path", item.path)
+            .add("revision", item.recycleRevision).build()
+        val request = Request.Builder().url("${endpoint.trimEnd('/')}/api/companion/recycle")
+            .header("X-KT-Recycle-Code", code).post(body).build()
+        recycleClient.newCall(request).execute().use { response ->
+            when (response.code) {
+                200 -> check(JSONObject(response.body!!.string()).optBoolean("ok"))
+                403 -> error("操作码错误或已过期，请在电脑托盘重新获取")
+                409 -> error("文件已变化或不允许回收，请刷新目录")
+                423 -> error("电脑正在处理其他文件，请稍后再试")
+                else -> error("电脑未确认回收，请检查文件占用和回收站")
+            }
+        }
+    }
+
     suspend fun listPcFiles(endpoint: String, dir: String): PcFileListResult = withContext(Dispatchers.IO) {
         val url = "${endpoint.trimEnd('/')}/api/files".toHttpUrl()
             .newBuilder()
@@ -435,7 +456,8 @@ class CompanionApiClient {
                                 name = obj.optString("name"),
                                 path = obj.optString("path"),
                                 isDir = obj.optBoolean("isDir", false),
-                                size = obj.optLong("size", 0L)
+                                size = obj.optLong("size", 0L),
+                                recycleRevision = obj.optString("recycleRevision")
                             )
                         )
                     }
