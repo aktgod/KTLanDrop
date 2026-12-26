@@ -1,6 +1,8 @@
 package com.ktlandrop.companion.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -84,33 +86,7 @@ fun PcFilesScreen(
     val selected = remember(browserState) { mutableStateMapOf<String, Boolean>() }
     var pending by remember(browserState) { mutableStateOf<PcFileItem?>(null) }
     pending?.let { file ->
-        var code by remember(file) { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text("移入电脑回收站？") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(file.path, style = MaterialTheme.typography.titleMedium)
-                    Text("${formatBytes(file.size)} · 可在 Windows 回收站还原，手机上的副本不受影响。")
-                    if (!authorized) {
-                        Text("右键电脑托盘 KTLanDrop 图标，选择「手机回收文件 · 获取操作码」。仅在可信网络使用。")
-                        OutlinedTextField(value = code,
-                            onValueChange = { code = it.filter { c -> c in '0'..'9' }.take(8) },
-                            label = { Text("8 位操作码") }, singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(enabled = !recycling && (authorized || code.length == 8), onClick = {
-                    pending = null
-                    onRecycle(file, code)
-                }) { Text("移入回收站", color = if (authorized || code.length == 8) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurfaceVariant) }
-            },
-            dismissButton = { TextButton(onClick = { pending = null }) { Text("取消") } }
-        )
+        RecycleDialog(file, authorized, recycling, dismiss = { pending = null }, onRecycle = onRecycle)
     }
     var shelf by remember { mutableStateOf(false) }
     BackHandler(enabled = selecting || shelf) {
@@ -425,4 +401,44 @@ private fun PcItemRow(
             }
         }
     }
+}
+
+@Composable
+internal fun RecycleDialog(
+    file: PcFileItem,
+    authorized: Boolean,
+    recycling: Boolean,
+    comicSummary: String? = null,
+    dismiss: () -> Unit,
+    onRecycle: (PcFileItem, String) -> Unit
+) {
+    var code by remember(file) { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = { dismiss() },
+        title = { Text(if (file.isDir) "回收整本漫画？" else "移入电脑回收站？") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (comicSummary != null) Text("《${file.name}》 · $comicSummary")
+                Text(file.path, style = MaterialTheme.typography.titleMedium)
+                Text(if (file.isDir) "${formatBytes(file.size)} · 将把此目录的全部章节、封面和元数据一起移入电脑回收站。还原后可继续阅读。"
+                    else "${formatBytes(file.size)} · 可在 Windows 回收站还原，手机上的副本不受影响。")
+                if (!authorized) {
+                    Text("首次使用请右键电脑托盘 KTLanDrop 图标，选择「手机回收文件 · 获取配对码」。配对后长期有效，可在电脑撤销。请在可信网络配对。")
+                    OutlinedTextField(value = code,
+                        onValueChange = { code = it.filter { c -> c in '0'..'9' }.take(8) },
+                        label = { Text("8 位一次性配对码") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !recycling && (authorized || code.length == 8), onClick = {
+                dismiss()
+                onRecycle(file, code)
+            }) { Text(if (authorized) "移入回收站" else "配对并回收", color = if (authorized || code.length == 8) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant) }
+        },
+        dismissButton = { TextButton(onClick = { dismiss() }) { Text("取消") } }
+    )
 }

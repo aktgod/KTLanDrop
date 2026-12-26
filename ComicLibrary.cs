@@ -195,6 +195,108 @@ namespace KTLanDrop
             return new JavaScriptSerializer { MaxJsonLength = 16777216 }.Serialize(new { books = result, partial = limited });
         }
 
+        internal sealed class RecyclePlan
+        {
+            internal string FullPath, Revision;
+            internal int Chapters, Files;
+            internal long Bytes;
+        }
+
+        internal void Invalidate()
+        {
+            lock (sync) cachedRoot = null;
+        }
+
+        // Only a scanned, individual series can be recycled. Progress-only entries and
+        // containers (including downloader folders) must never grant directory access.
+        internal RecyclePlan Inspect(string root, string series)
+        {
+            if (!StudyRecycle.InStudy(root) || String.IsNullOrEmpty(series) || series == "/") return null;
+            lock (sync)
+            {
+                Book book;
+                if (cachedRoot != root || books == null || !books.TryGetValue(series, out book)
+                    || book.Series != series) return null;
+                foreach (var other in books.Keys)
+                    if (other.StartsWith(series + "/", StringComparison.OrdinalIgnoreCase)) return null;
+            }
+            try
+            {
+                string full;
+                if (!PathGuard.TryResolve(root, series, out full) || !Directory.Exists(full)
+                    || !StudyRecycle.InStudy(full) || Relative(root, full) != series) return null;
+                var dir = new DirectoryInfo(full);
+                if (LibraryName(dir.Name)) return null;
+                bool insideLibrary = false;
+                for (var parent = dir.Parent; parent != null && StudyRecycle.InStudy(parent.FullName); parent = parent.Parent)
+                {
+                    if (!Visible(parent)) return null;
+                    if (LibraryName(parent.Name)) insideLibrary = true;
+                }
+                if (!insideLibrary || !Visible(dir)) return null;
+
+                var plan = new RecyclePlan { FullPath = full };
+                var entries = new List<string>();
+                entries.Add(full + "|" + dir.CreationTimeUtc.Ticks + "|" + dir.LastWriteTimeUtc.Ticks);
+                foreach (var item in dir.EnumerateFileSystemInfos())
+                {
+                    if (!Visible(item)) return null;
+                    var chapter = item as DirectoryInfo;
+                    if (chapter != null)
+                    {
+                        if (LibraryName(chapter.Name)) return null;
+                        entries.Add(chapter.Name + "|" + chapter.CreationTimeUtc.Ticks + "|" + chapter.LastWriteTimeUtc.Ticks);
+                        bool pages = false;
+                        foreach (var page in chapter.EnumerateFileSystemInfos())
+                        {
+                            var file = page as FileInfo;
+                            if (file == null || !Visible(file)) return null;
+                            if (ComicHelper.IsImageFile(file.Name) && !ComicHelper.IsCover(file.Name)) pages = true;
+                            else if (!Metadata(file.Name)) return null;
+                            RecordFile(plan, entries, file);
+                        }
+                        if (!pages) return null;
+                        plan.Chapters++;
+                    }
+                    else
+                    {
+                        var file = (FileInfo)item;
+                        if (ComicHelper.IsComicArchive(file.Name))
+                        {
+                            if (FirstImage(file.FullName) == null) return null;
+                            plan.Chapters++;
+                        }
+                        else if (!Metadata(file.Name)) return null;
+                        RecordFile(plan, entries, file);
+                    }
+                }
+                if (plan.Chapters == 0) return null;
+                entries.Sort(StringComparer.Ordinal);
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                    plan.Revision = Convert.ToBase64String(sha.ComputeHash(
+                        System.Text.Encoding.UTF8.GetBytes(String.Join("\n", entries))));
+                return plan;
+            }
+            catch (InvalidDataException) { return null; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private static bool Metadata(string name)
+        {
+            return (ComicHelper.IsImageFile(name) && ComicHelper.IsCover(name))
+                || name == "元数据.json" || name == "章节元数据.json"
+                || name.Equals("ComicInfo.xml", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("metadata.json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void RecordFile(RecyclePlan plan, List<string> entries, FileInfo file)
+        {
+            plan.Files++;
+            plan.Bytes += file.Length;
+            entries.Add(file.FullName + "|" + StudyRecycle.Revision(file));
+        }
+
         internal static bool ValidChapter(string root, string series, string chapter)
         {
             string dir, path;

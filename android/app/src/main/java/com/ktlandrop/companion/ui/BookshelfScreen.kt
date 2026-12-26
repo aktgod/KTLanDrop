@@ -1,6 +1,10 @@
 package com.ktlandrop.companion.ui
 
 import android.content.Context
+import android.widget.Toast
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.DeleteOutline
+import com.ktlandrop.companion.network.ComicRecyclePlan
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -66,7 +70,37 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
     var query by rememberSaveable { mutableStateOf("") }
     var changing by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<ShelfBook?>(null) }
+    var plan by remember(endpoint) { mutableStateOf<ComicRecyclePlan?>(null) }
     val grid = rememberLazyGridState()
+    fun inspect(book: ShelfBook) {
+        changing = book.series
+        scope.launch {
+            try {
+                plan = api.previewComicRecycle(endpoint, book)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                Toast.makeText(context, if (e is IllegalStateException) e.message else "无法核对漫画目录，请检查电脑连接", Toast.LENGTH_LONG).show()
+            } finally { changing = null }
+        }
+    }
+    plan?.let { preview ->
+        RecycleDialog(preview.item, preview.authorized, busy || changing != null,
+            comicSummary = "${preview.chapters} 章 · ${preview.files} 个文件", dismiss = { plan = null }) { item, code ->
+            changing = item.path
+            scope.launch {
+                try {
+                    api.recyclePcFile(endpoint, item, code, comic = true)
+                    books = books.filterNot { it.series == item.path }
+                    Toast.makeText(context, "《${item.name}》已移入电脑回收站", Toast.LENGTH_SHORT).show()
+                    refresh++
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    val reason = if (e is IllegalStateException) e.message else "未收到回收确认，请刷新书架核对结果"
+                    Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+                } finally { changing = null }
+            }
+        }
+    }
     LifecycleResumeEffect(endpoint) {
         refresh++
         onPauseOrDispose { }
@@ -109,6 +143,19 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
             confirmButton = { TextButton(onClick = { confirm = null; change(book) }) { Text("移除") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("保留") } })
     }
+    // Derive containers from the full shelf so filtering cannot reveal a group action.
+    val groups = remember(books) {
+        buildSet {
+            add("/")
+            books.forEach { book ->
+                var path = book.series
+                while ('/' in path) {
+                    path = path.substringBeforeLast('/')
+                    add(path)
+                }
+            }
+        }
+    }
     val visible = remember(books, tab, query) {
         val filtered = books.filter { it.series.contains(query.trim(), true) || it.title.contains(query.trim(), true) }
         when (tab) {
@@ -137,7 +184,7 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(label) })
             }
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (busy || changing != null) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (message.isNotEmpty()) Text(message, Modifier.padding(vertical = 10.dp), color = colors.error)
         if (!busy && visible.isEmpty() && message.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -156,12 +203,30 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
             items(visible, key = { it.series }) { book ->
                 Column {
                     Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(14.dp))
-                        .background(colors.surfaceContainerHigh)
-                        .clickable(onClickLabel = "打开${book.title}") { open(endpoint, book.path) }) {
+                        .background(colors.surfaceContainerHigh)) {
                         Text(book.title, Modifier.align(Alignment.Center).padding(12.dp), maxLines = 3)
                         AsyncImage(model = endpoint + book.cover, contentDescription = book.title,
                             contentScale = ContentScale.Crop, alignment = Alignment.TopCenter,
                             modifier = Modifier.fillMaxSize())
+                        Box(Modifier.matchParentSize().clickable(enabled = changing == null,
+                            onClickLabel = "打开${book.title}") { open(endpoint, book.path) })
+                        if (book.series !in groups) {
+                            Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) {
+                                var menu by remember(book.series) { mutableStateOf(false) }
+                                IconButton(onClick = { menu = true }, enabled = !busy && changing == null,
+                                    modifier = Modifier.size(48.dp)) {
+                                    Icon(Icons.Rounded.MoreVert, "更多操作 · ${book.title}", tint = Color.White,
+                                        modifier = Modifier.background(Color.Black.copy(alpha = .65f), RoundedCornerShape(18.dp))
+                                            .padding(6.dp))
+                                }
+                                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("整本移入电脑回收站", color = colors.error) },
+                                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = colors.error) },
+                                        onClick = { menu = false; inspect(book) })
+                                }
+                            }
+                        }
                         if (book.read) {
                             Text(if (book.total > 0) "${book.page + 1} / ${book.total} 页" else "第 ${book.page + 1} 页",
                                 Modifier.align(Alignment.BottomStart).padding(10.dp)

@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Text;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
@@ -14,6 +16,117 @@ namespace KTLanDrop
         private int failures;
         private DateTime expires;
         private bool busy;
+        private readonly Dictionary<string, DateTime> challenges = new Dictionary<string, DateTime>();
+        private static readonly string KeyPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KTLanDrop", "recycle-phone.pub");
+
+        internal void ResetSession()
+        {
+            lock (gate) { code = null; challenges.Clear(); }
+        }
+
+        internal void Revoke()
+        {
+            lock (gate)
+            {
+                ResetSession();
+                File.Delete(KeyPath);
+            }
+        }
+
+        private static byte[] LoadKey()
+        {
+            if (!File.Exists(KeyPath)) return null;
+            var key = File.ReadAllBytes(KeyPath);
+            return key.Length == 256 ? key : null;
+        }
+
+        internal string KeyId()
+        {
+            try
+            {
+                lock (gate)
+                {
+                    var key = LoadKey();
+                    using (var hash = SHA256.Create())
+                        return key == null ? "" : Convert.ToBase64String(hash.ComputeHash(key));
+                }
+            }
+            catch (IOException) { return ""; }
+            catch (UnauthorizedAccessException) { return ""; }
+        }
+
+        private static RSAParameters PublicKey(byte[] modulus)
+        {
+            return new RSAParameters { Modulus = modulus, Exponent = new byte[] { 1, 0, 1 } };
+        }
+
+        internal int Pair(string pin, string modulus)
+        {
+            lock (gate)
+            {
+                if (code == null || DateTime.UtcNow >= expires) return 403;
+                if (code != pin)
+                {
+                    if (++failures >= 5) code = null;
+                    return 403;
+                }
+                var key = Convert.FromBase64String(modulus ?? "");
+                if (key.Length != 256 || key[0] < 128 || (key[255] & 1) == 0) return 400;
+                using (var rsa = new RSACryptoServiceProvider())
+                {
+                    rsa.PersistKeyInCsp = false;
+                    rsa.ImportParameters(PublicKey(key));
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(KeyPath));
+                string tmp = KeyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(tmp, key);
+                    if (File.Exists(KeyPath)) File.Replace(tmp, KeyPath, null);
+                    else File.Move(tmp, KeyPath);
+                }
+                finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                ResetSession();
+                return 200;
+            }
+        }
+
+        internal string Challenge()
+        {
+            lock (gate)
+            {
+                if (challenges.Count >= 128)
+                {
+                    foreach (var id in new List<string>(challenges.Keys))
+                        if (challenges[id] <= DateTime.UtcNow) challenges.Remove(id);
+                    if (challenges.Count >= 128) return null;
+                }
+                string nonce = Guid.NewGuid().ToString("N");
+                challenges[nonce] = DateTime.UtcNow.AddMinutes(1);
+                return nonce;
+            }
+        }
+
+        private bool Verify(bool comic, string nonce, string signature, string relative, string revision)
+        {
+            DateTime expiry;
+            if (nonce == null || signature == null || !challenges.TryGetValue(nonce, out expiry)
+                || expiry <= DateTime.UtcNow) return false;
+            var key = LoadKey();
+            if (key == null) return false;
+            string domain = comic ? "KTLanDrop-comic-recycle-v1" : "KTLanDrop-recycle-v1";
+            var data = Encoding.UTF8.GetBytes(domain + "\n" + nonce + "\n" + relative + "\n" + revision);
+            using (var rsa = new RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.ImportParameters(PublicKey(key));
+                if (!rsa.VerifyData(data, "SHA256", Convert.FromBase64String(signature))) return false;
+            }
+            challenges.Remove(nonce);
+            return true;
+        }
 
         internal string Enable()
         {
@@ -28,7 +141,6 @@ namespace KTLanDrop
             }
         }
 
-        internal void Disable() { lock (gate) code = null; }
 
         internal static bool InStudy(string path)
         {
@@ -58,29 +170,33 @@ namespace KTLanDrop
             return file.Length + "-" + file.LastWriteTimeUtc.Ticks + "-" + file.CreationTimeUtc.Ticks;
         }
 
-        internal int Execute(Func<string> root, string pin, string relative, string revision)
+        internal int Execute(ComicLibrary library, Func<string> root, string nonce, string signature, string relative, string revision)
         {
             lock (gate)
             {
-                if (code == null || DateTime.UtcNow >= expires) return 403;
-                if (code != pin)
-                {
-                    if (++failures >= 5) code = null;
-                    return 403;
-                }
+                if (!Verify(library != null, nonce, signature, relative, revision)) return 403;
                 if (busy) return 423;
                 busy = true;
             }
             try
             {
                 int status = 500;
+                string selectedRoot = root();
                 var worker = new Thread(delegate()
                 {
                     try
                     {
                         string file;
-                        if (!Eligible(root(), relative, revision, out file)) { status = 409; return; }
-                        status = MoveToBin(file) ? 200 : 500;
+                        if (library != null)
+                        {
+                            var plan = library.Inspect(selectedRoot, relative);
+                            if (plan == null || plan.Revision != revision) { status = 409; return; }
+                            file = plan.FullPath;
+                        }
+                        else if (!Eligible(selectedRoot, relative, revision, out file)) { status = 409; return; }
+                        if (selectedRoot != root()) { status = 409; return; }
+                        status = MoveToBin(file, library != null) ? 200 : 500;
+                        if (library != null) library.Invalidate();
                     }
                     catch (Exception) { status = 500; }
                 });
@@ -99,7 +215,7 @@ namespace KTLanDrop
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern bool CreateHardLink(string link, string existing, IntPtr security);
 
-        private static bool MoveToBin(string path)
+        private static bool MoveToBin(string path, bool directory)
         {
             Guid iid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
             IShellItem item;
@@ -115,10 +231,14 @@ namespace KTLanDrop
                 const uint recycle = 0x80000, earlyFailure = 0x100000, noUi = 0x0614, allowUndo = 0x40;
                 operation.SetOperationFlags(recycle | earlyFailure | noUi | allowUndo);
                 operation.DeleteItem(item, sink);
-                linked = CreateHardLink(guard, path, IntPtr.Zero);
-                if (!linked) return false;
+                // Folders are one Shell item. Never traverse or delete their contents ourselves.
+                if (!directory)
+                {
+                    linked = CreateHardLink(guard, path, IntPtr.Zero);
+                    if (!linked) return false;
+                }
                 operation.PerformOperations();
-                return sink.Recycled && !File.Exists(path);
+                return sink.Recycled && !Directory.Exists(path) && !File.Exists(path);
             }
             finally
             {

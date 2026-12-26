@@ -956,19 +956,24 @@ namespace KTLanDrop
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("显示主界面", null, (s, e) => RestoreFromTray());
             menu.Items.Add("复制访问网址", null, (s, e) => { if (!string.IsNullOrEmpty(_txtUrl.Text)) Clipboard.SetText(_txtUrl.Text); });
-            menu.Items.Add("手机回收文件 · 获取操作码", null, (s, e) =>
+            menu.Items.Add("手机回收文件 · 获取配对码", null, (s, e) =>
             {
                 if (_server == null || !StudyRecycle.InStudy(_server.ShareRoot))
                 {
                     MessageBox.Show(@"请先启动服务并共享 E:\study 或其子目录。", "手机回收文件");
                     return;
                 }
-                MessageBox.Show("操作码：" + _server.Recycle.Enable()
-                    + "\n\n30 分钟内有效，重新获取将替换旧码。\n仅在可信网络使用，请勿向他人透露。", "手机回收文件");
+                MessageBox.Show("一次性配对码：" + _server.Recycle.Enable()
+                    + "\n\n30 分钟内有效。配对后长期授权，重新配对将替换原手机。\n仅在可信网络使用，请勿向他人透露。", "手机回收文件");
             });
             menu.Items.Add("手机回收文件 · 撤销授权", null, (s, e) =>
             {
-                if (_server != null) _server.Recycle.Disable();
+                try
+                {
+                    (_server == null ? new StudyRecycle() : _server.Recycle).Revoke();
+                    MessageBox.Show("已撤销手机授权，下一次回收文件需要重新配对。", "手机回收文件");
+                }
+                catch (Exception) { MessageBox.Show("撤销失败，请检查授权文件权限。", "手机回收文件"); }
             });
             menu.Items.Add("设置与工具...", null, (s, e) => { RestoreFromTray(); OpenSettingsDialog(); });
             menu.Items.Add(new ToolStripSeparator());

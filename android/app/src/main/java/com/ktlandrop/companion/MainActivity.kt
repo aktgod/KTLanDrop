@@ -294,8 +294,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                         ImageViewerActivity.launch(context, url, title)
                     },
                     recycling = viewModel.recycling.collectAsStateWithLifecycle().value,
-                    authorized = viewModel.authorizedEndpoint.collectAsStateWithLifecycle().value ==
-                        pcBrowserState.pcId + "|" + pcBrowserState.activeEndpoint,
+                    authorized = pcBrowserState.recycleAuthorized,
                     onRecycle = viewModel::recyclePcFile,
                     onDownload = viewModel::enqueueDownloads
                 )

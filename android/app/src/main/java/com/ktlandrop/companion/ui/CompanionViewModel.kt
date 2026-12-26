@@ -44,6 +44,7 @@ data class PcBrowserState(
     val showingQuickShares: Boolean = false,
     val currentDir: String = "",
     val files: List<PcFileItem> = emptyList(),
+    val recycleAuthorized: Boolean = false,
     val quickShares: List<PcQuickShareItem> = emptyList(),
     val pcId: String = "",
     val activeEndpoint: String = "",
@@ -371,6 +372,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     showingQuickShares = false,
                     currentDir = res.dir,
                     files = res.items,
+                    recycleAuthorized = res.recycleAuthorized,
                     pcId = info.pcId,
                     activeEndpoint = info.endpoint,
                     error = null
@@ -415,32 +417,27 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _recycling = MutableStateFlow(false)
     val recycling = _recycling.asStateFlow()
-    private val _authorizedEndpoint = MutableStateFlow("")
-    val authorizedEndpoint = _authorizedEndpoint.asStateFlow()
-    private var recycleCode = ""
 
     fun recyclePcFile(item: PcFileItem, enteredCode: String) {
         val browser = _pcBrowserState.value
         if (_recycling.value || browser.loading || browser.showingQuickShares ||
             item !in browser.files || item.isDir || item.recycleRevision.isBlank()) return
         val endpoint = browser.activeEndpoint
-        val destination = browser.pcId + "|" + endpoint
-        val code = enteredCode.ifEmpty { if (_authorizedEndpoint.value == destination) recycleCode else "" }
-        if (code.length != 8) return
+        if (!browser.recycleAuthorized && enteredCode.length != 8) return
         _recycling.value = true
         viewModelScope.launch {
             try {
-                app.apiClient.recyclePcFile(endpoint, item, code)
-                recycleCode = code
-                _authorizedEndpoint.value = destination
+                app.apiClient.recyclePcFile(endpoint, item, enteredCode)
                 _toastMessage.value = "已移入电脑回收站：${item.name}"
                 val now = _pcBrowserState.value
                 if (!now.showingQuickShares && now.activeEndpoint == endpoint && now.currentDir == browser.currentDir) {
-                    _pcBrowserState.value = now.copy(files = now.files - item)
+                    _pcBrowserState.value = now.copy(files = now.files - item, recycleAuthorized = true)
                 }
             } catch (e: Exception) {
-                recycleCode = ""
-                _authorizedEndpoint.value = ""
+                val now = _pcBrowserState.value
+                if (!now.showingQuickShares && now.activeEndpoint == endpoint && !now.loading) {
+                    loadPcDirectory(now.currentDir)
+                }
                 _toastMessage.value = if (e is IllegalStateException) e.message
                     else "未收到回收确认，请先刷新目录核对结果"
             } finally { _recycling.value = false }

@@ -52,7 +52,7 @@ namespace KTLanDrop
         public string ShareRoot
         {
             get { return shareRootPath; }
-            set { Recycle.Disable(); shareRootPath = value; }
+            set { Recycle.ResetSession(); shareRootPath = value; }
         }
         public string ReceiveRoot { get; set; }
         public int Port { get; private set; }
@@ -104,7 +104,7 @@ namespace KTLanDrop
         {
             lock (_connectionLock)
             {
-                Recycle.Disable();
+                Recycle.ResetSession();
                 _running = false;
                 _phoneLink = null;
                 if (_listener != null)
@@ -385,8 +385,9 @@ namespace KTLanDrop
             // No representation validators are advertised. Fall back to the full file on If-Range.
             string range = request.HasIfRange ? null : request.Range;
 
-            if (post && path == "/api/companion/recycle")
-                HandleRecycle(stream, request);
+            if (post && (path == "/api/companion/recycle" || path == "/api/companion/recycle/pair"
+                || path == "/api/companion/recycle/challenge" || path == "/api/companion/recycle/comic"))
+                HandleRecycle(stream, request, path);
             else if (path.StartsWith("/api/companion/", StringComparison.Ordinal))
                 HandleCompanion(client, stream, request, path, query);
             else if (get && path == "/")
@@ -410,6 +411,15 @@ namespace KTLanDrop
                     GetQueryParam(query, "sizes") == "1"));
             else if ((get || head) && path == "/api/comic/page")
                 ComicHelper.ServeComicPage(stream, ShareRoot, GetQueryParam(query, "path"), GetQueryParam(query, "entry"), head);
+            else if (get && path == "/api/comic/recycle-preview")
+            {
+                var plan = _comicLibrary.Inspect(ShareRoot, GetQueryParam(query, "series"));
+                if (plan == null) SendJsonError(stream, 409, "Conflict", "Not an individual comic");
+                else SendText(stream, 200, "OK", JsonType, new JavaScriptSerializer().Serialize(new {
+                    chapters = plan.Chapters, files = plan.Files, size = plan.Bytes,
+                    revision = plan.Revision, recycleKeyId = Recycle.KeyId()
+                }));
+            }
             else if (get && path == "/api/comic/shelf")
                 SendText(stream, 200, "OK", JsonType, _comicLibrary.List(ShareRoot, GetQueryParam(query, "refresh") == "1"));
             else if (post && path == "/api/comic/favorite")
@@ -575,16 +585,34 @@ namespace KTLanDrop
             return new { ok = true, active = true, expiresInSeconds = PhoneLinkTtl, observedIp };
         }
 
-        private void HandleRecycle(NetworkStream stream, Request request)
+        private void HandleRecycle(NetworkStream stream, Request request, string path)
         {
-            string body = ReadTextBody(stream, request, 8192);
-            if (body == null || String.IsNullOrEmpty(request.RecycleCode))
+            if (!StudyRecycle.InStudy(ShareRoot))
             {
-                SendJsonError(stream, 403, "Forbidden", "Authorization required");
+                SendJsonError(stream, 403, "Forbidden", "Study share required");
                 return;
             }
-            int result = Recycle.Execute(() => ShareRoot, request.RecycleCode,
-                GetQueryParam(body, "path"), GetQueryParam(body, "revision"));
+            if (path.EndsWith("/challenge", StringComparison.Ordinal))
+            {
+                string nonce = Recycle.Challenge();
+                if (nonce == null) SendJsonError(stream, 429, "Too Many Requests", "Try later");
+                else SendText(stream, 200, "OK", JsonType, "{\"nonce\":\"" + nonce + "\"}");
+                return;
+            }
+            string body = ReadTextBody(stream, request, 8192);
+            int result;
+            try
+            {
+                if (path.EndsWith("/pair", StringComparison.Ordinal))
+                    result = Recycle.Pair(request.RecycleCode, GetQueryParam(body, "modulus"));
+                else result = Recycle.Execute(path == "/api/companion/recycle/comic" ? _comicLibrary : null,
+                    () => ShareRoot, GetQueryParam(body, "nonce"),
+                    GetQueryParam(body, "signature"), GetQueryParam(body, "path"), GetQueryParam(body, "revision"));
+            }
+            catch (FormatException) { result = 400; }
+            catch (System.Security.Cryptography.CryptographicException) { result = 403; }
+            catch (IOException) { result = 500; }
+            catch (UnauthorizedAccessException) { result = 500; }
             if (result == 200) SendText(stream, 200, "OK", JsonType, "{\"ok\":true}");
             else SendJsonError(stream, result, "Recycle rejected", "Recycle rejected");
         }
@@ -626,7 +654,8 @@ namespace KTLanDrop
             catch (UnauthorizedAccessException) { }
 
             SendText(stream, 200, "OK", JsonType,
-                "{\"dir\":\"" + JsonEscape(displayDir) + "\",\"items\":[" + items + "]}");
+                "{\"dir\":\"" + JsonEscape(displayDir) + "\",\"recycleKeyId\":\"" + Recycle.KeyId()
+                + "\",\"items\":[" + items + "]}");
         }
 
         private static bool IsVisible(FileSystemInfo item)

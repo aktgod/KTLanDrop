@@ -48,7 +48,8 @@ data class PcFileItem(
 
 data class PcFileListResult(
     val dir: String,
-    val items: List<PcFileItem>
+    val items: List<PcFileItem>,
+    val recycleAuthorized: Boolean
 )
 
 data class PcQuickShareItem(
@@ -97,6 +98,7 @@ data class ShelfBook(
     val series: String, val title: String, val path: String, val chapter: String, val cover: String,
     val read: Boolean, val last: Long, val page: Int, val total: Int, val favorite: Boolean
 )
+data class ComicRecyclePlan(val item: PcFileItem, val chapters: Int, val files: Int, val authorized: Boolean)
 data class ComicShelf(val books: List<ShelfBook>, val partial: Boolean)
 
 sealed class InitUploadResult {
@@ -417,17 +419,46 @@ class CompanionApiClient {
     private val recycleClient = transferClient.newBuilder()
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
 
-    suspend fun recyclePcFile(endpoint: String, item: PcFileItem, code: String) = withContext(Dispatchers.IO) {
-        require(!item.isDir && item.recycleRevision.isNotEmpty())
+    suspend fun previewComicRecycle(endpoint: String, book: ShelfBook): ComicRecyclePlan = withContext(Dispatchers.IO) {
+        val url = "${endpoint.trimEnd('/')}/api/comic/recycle-preview".toHttpUrl()
+            .newBuilder().addQueryParameter("series", book.series).build()
+        recycleClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            check(response.code != 404) { "请先更新电脑端 KTLanDrop" }
+            check(response.isSuccessful) { "无法确认单本漫画范围。合集、混合目录和历史记录不能整组回收，请刷新书架后选择具体作品。" }
+            val json = JSONObject(response.body!!.string())
+            ComicRecyclePlan(
+                PcFileItem(book.title, book.series, true, json.getLong("size"), json.getString("revision")),
+                json.getInt("chapters"), json.getInt("files"), RecycleIdentity.matches(json.optString("recycleKeyId"))
+            )
+        }
+    }
+
+    suspend fun recyclePcFile(endpoint: String, item: PcFileItem, code: String, comic: Boolean = false) = withContext(Dispatchers.IO) {
+        require(item.isDir == comic && item.recycleRevision.isNotEmpty())
+        val base = "${endpoint.trimEnd('/')}/api/companion/recycle"
+        if (code.isNotEmpty()) {
+            val pairing = okhttp3.FormBody.Builder().add("modulus", RecycleIdentity.publicKey()).build()
+            val pair = Request.Builder().url("$base/pair").header("X-KT-Recycle-Code", code).post(pairing).build()
+            recycleClient.newCall(pair).execute().use { response ->
+                check(response.code == 200 && JSONObject(response.body!!.string()).optBoolean("ok")) {
+                    if (response.code == 403) "配对码错误或已失效，请在电脑托盘重新获取" else "配对失败，请检查电脑端版本和授权"
+                }
+            }
+        }
+        val challenge = Request.Builder().url("$base/challenge").post(okhttp3.FormBody.Builder().build()).build()
+        val nonce = recycleClient.newCall(challenge).execute().use { response ->
+            check(response.code == 200) { "获取回收授权失败，请刷新目录重试" }
+            JSONObject(response.body!!.string()).getString("nonce")
+        }
         val body = okhttp3.FormBody.Builder().add("path", item.path)
-            .add("revision", item.recycleRevision).build()
-        val request = Request.Builder().url("${endpoint.trimEnd('/')}/api/companion/recycle")
-            .header("X-KT-Recycle-Code", code).post(body).build()
+            .add("revision", item.recycleRevision).add("nonce", nonce)
+            .add("signature", RecycleIdentity.sign(nonce, item, comic)).build()
+        val request = Request.Builder().url(if (comic) "$base/comic" else base).post(body).build()
         recycleClient.newCall(request).execute().use { response ->
             when (response.code) {
                 200 -> check(JSONObject(response.body!!.string()).optBoolean("ok"))
-                403 -> error("操作码错误或已过期，请在电脑托盘重新获取")
-                409 -> error("文件已变化或不允许回收，请刷新目录")
+                403 -> error("授权已失效，请刷新目录并重新配对")
+                409 -> error(if (comic) "漫画目录已变化，请刷新书架后重新确认" else "文件已变化或不允许回收，请刷新目录")
                 423 -> error("电脑正在处理其他文件，请稍后再试")
                 else -> error("电脑未确认回收，请检查文件占用和回收站")
             }
@@ -463,7 +494,8 @@ class CompanionApiClient {
                     }
                 }
             }
-            PcFileListResult(dir = json.optString("dir"), items = items)
+            PcFileListResult(dir = json.optString("dir"), items = items,
+                recycleAuthorized = RecycleIdentity.matches(json.optString("recycleKeyId")))
         }
     }
 
