@@ -64,11 +64,21 @@ private val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus"
 
 private fun extOf(name: String): String = name.substringAfterLast('.', "").lowercase()
 
+enum class PcFilesSection {
+    FILES,
+    QUICK_SHARES,
+    MESSAGES
+}
+
 @Composable
 fun PcFilesScreen(
     browserState: PcBrowserState,
+    messagesState: MessagesUiState,
+    initialSection: PcFilesSection = PcFilesSection.FILES,
     onLoadDirectory: (String) -> Unit,
     onLoadQuickShares: () -> Unit,
+    onPollMessages: (Boolean) -> Unit,
+    onSendMessage: (String) -> Unit,
     onOpenVideo: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
     onOpenComic: (endpoint: String, relPath: String) -> Unit,
     onOpenImage: (endpoint: String, key: String, title: String, isQuickShare: Boolean) -> Unit,
@@ -77,34 +87,39 @@ fun PcFilesScreen(
     onRecycle: (PcFileItem, String) -> Unit,
     onDownload: (List<PcFileItem>, Boolean) -> Unit
 ) {
-    val quick = browserState.showingQuickShares
-    val files = remember(browserState) {
+    var section by remember(initialSection) { mutableStateOf(initialSection) }
+    val quick = section == PcFilesSection.QUICK_SHARES
+    val files = remember(browserState, quick) {
         if (quick) browserState.quickShares.map { PcFileItem(it.name, it.id, false, it.size) }
         else browserState.files.filterNot { it.isDir }
     }
-    var selecting by remember(browserState) { mutableStateOf(false) }
-    val selected = remember(browserState) { mutableStateMapOf<String, Boolean>() }
+    var selecting by remember(browserState, section) { mutableStateOf(false) }
+    val selected = remember(browserState, section) { mutableStateMapOf<String, Boolean>() }
     var pending by remember(browserState) { mutableStateOf<PcFileItem?>(null) }
     pending?.let { file ->
         RecycleDialog(file, authorized, recycling, dismiss = { pending = null }, onRecycle = onRecycle)
     }
-    var shelf by remember { mutableStateOf(false) }
-    BackHandler(enabled = selecting || shelf) {
+    BackHandler(enabled = selecting) {
         selecting = false
-        shelf = false
         selected.clear()
     }
-    if (shelf) {
-        BookshelfScreen(browserState, onBack = { shelf = false }, open = onOpenComic)
-        return
-    }
-    LaunchedEffect(Unit) {
-        if (browserState.files.isEmpty() && browserState.quickShares.isEmpty() && !browserState.loading) {
-            onLoadDirectory("")
+    LaunchedEffect(section) {
+        when (section) {
+            PcFilesSection.FILES -> {
+                if (browserState.files.isEmpty() && !browserState.loading) {
+                    onLoadDirectory(browserState.currentDir)
+                }
+            }
+            PcFilesSection.QUICK_SHARES -> {
+                if (browserState.quickShares.isEmpty() && !browserState.loading) {
+                    onLoadQuickShares()
+                }
+            }
+            PcFilesSection.MESSAGES -> Unit
         }
     }
 
-    val hasComicContentInDir = !browserState.showingQuickShares && browserState.files.any { f ->
+    val hasComicContentInDir = section == PcFilesSection.FILES && browserState.files.any { f ->
         !f.isDir && (extOf(f.name) in IMAGE_EXTS || extOf(f.name) in COMIC_EXTS)
     }
 
@@ -118,14 +133,25 @@ fun PcFilesScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilterChip(
-                selected = !browserState.showingQuickShares,
-                onClick = { onLoadDirectory(browserState.currentDir) },
+                selected = section == PcFilesSection.FILES,
+                onClick = {
+                    section = PcFilesSection.FILES
+                    onLoadDirectory(browserState.currentDir)
+                },
                 label = { Text("共享目录") }
             )
             FilterChip(
-                selected = browserState.showingQuickShares,
-                onClick = onLoadQuickShares,
+                selected = section == PcFilesSection.QUICK_SHARES,
+                onClick = {
+                    section = PcFilesSection.QUICK_SHARES
+                    onLoadQuickShares()
+                },
                 label = { Text("快捷分享") }
+            )
+            FilterChip(
+                selected = section == PcFilesSection.MESSAGES,
+                onClick = { section = PcFilesSection.MESSAGES },
+                label = { Text("文本互传") }
             )
             Spacer(Modifier.weight(1f))
             if (hasComicContentInDir && browserState.activeEndpoint.isNotBlank() && browserState.currentDir.isNotBlank()) {
@@ -139,11 +165,25 @@ fun PcFilesScreen(
                 }
             }
             IconButton(onClick = {
-                if (browserState.showingQuickShares) onLoadQuickShares()
-                else onLoadDirectory(browserState.currentDir)
+                when (section) {
+                    PcFilesSection.FILES -> onLoadDirectory(browserState.currentDir)
+                    PcFilesSection.QUICK_SHARES -> onLoadQuickShares()
+                    PcFilesSection.MESSAGES -> onPollMessages(false)
+                }
             }) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
             }
+        }
+
+        if (section == PcFilesSection.MESSAGES) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                MessagesScreen(
+                    state = messagesState,
+                    onPoll = onPollMessages,
+                    onSend = onSendMessage
+                )
+            }
+            return
         }
 
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -160,12 +200,6 @@ fun PcFilesScreen(
                     selected.clear()
                 }) { Text("下载 · ${selected.size}") }
             } else {
-                FilledTonalButton(enabled = browserState.pcId.isNotBlank(), onClick = { shelf = true },
-                    modifier = Modifier.height(48.dp)) {
-                    Icon(Icons.AutoMirrored.Rounded.MenuBook, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("我的书架")
-                }
                 Spacer(Modifier.weight(1f))
                 TextButton(enabled = files.isNotEmpty() && !browserState.loading && browserState.error == null,
                     onClick = { selecting = true }) { Text("批量下载") }

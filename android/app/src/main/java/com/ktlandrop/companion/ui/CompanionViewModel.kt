@@ -111,6 +111,11 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
                 _probeState.value = ConnectionProbeState(probing = false, info = info)
+                _pcBrowserState.value = _pcBrowserState.value.copy(
+                    activeEndpoint = info.endpoint,
+                    pcId = info.pcId
+                )
+                pollMessages(silent = true)
             } catch (t: Throwable) {
                 _probeState.value = ConnectionProbeState(
                     probing = false,

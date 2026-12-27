@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Backup
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,10 +52,11 @@ import com.ktlandrop.companion.reader.ComicReaderActivity
 import com.ktlandrop.companion.reader.ImageViewerActivity
 import com.ktlandrop.companion.tools.WebToolActivity
 import com.ktlandrop.companion.ui.BackupScreen
+import com.ktlandrop.companion.ui.BookshelfScreen
 import com.ktlandrop.companion.ui.CompanionViewModel
 import com.ktlandrop.companion.ui.KTLanDropTheme
-import com.ktlandrop.companion.ui.MessagesScreen
 import com.ktlandrop.companion.ui.PcFilesScreen
+import com.ktlandrop.companion.ui.PcFilesSection
 import com.ktlandrop.companion.ui.QueueScreen
 import com.ktlandrop.companion.ui.SettingsScreen
 import com.ktlandrop.companion.ui.ToolboxScreen
@@ -91,10 +92,11 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
-    var showMessagesSubScreen by remember { mutableStateOf(false) }
+    var showPcFilesSubScreen by remember { mutableStateOf(false) }
+    var pcFilesInitialSection by remember { mutableStateOf(PcFilesSection.FILES) }
 
-    BackHandler(enabled = selectedTab == 3 && showMessagesSubScreen) {
-        showMessagesSubScreen = false
+    BackHandler(enabled = selectedTab == 0 && showPcFilesSubScreen) {
+        showPcFilesSubScreen = false
     }
 
     val requiredPermissions = remember {
@@ -124,6 +126,7 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasPermissions = checkPermissions()
+                viewModel.pollMessages(silent = true)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -184,19 +187,19 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    if (selectedTab == 3 && showMessagesSubScreen) {
-                        IconButton(onClick = { showMessagesSubScreen = false }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回百宝箱")
+                    if (selectedTab == 0 && showPcFilesSubScreen) {
+                        IconButton(onClick = { showPcFilesSubScreen = false }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回传输")
                         }
                     }
                 },
                 title = {
                     Text(
                         when {
+                            selectedTab == 0 && showPcFilesSubScreen -> "电脑文件与消息"
                             selectedTab == 0 -> "KTLanDrop 传输"
-                            selectedTab == 1 -> "电脑文件与影音"
+                            selectedTab == 1 -> "我的书架"
                             selectedTab == 2 -> "传输队列"
-                            selectedTab == 3 && showMessagesSubScreen -> "文本互传"
                             selectedTab == 3 -> "百宝箱"
                             else -> "连接与设置"
                         }
@@ -209,15 +212,18 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
             NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
+                    onClick = {
+                        if (selectedTab == 0) showPcFilesSubScreen = false
+                        selectedTab = 0
+                    },
                     icon = { Icon(Icons.Rounded.Backup, contentDescription = null) },
                     label = { Text("传输") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
-                    label = { Text("电脑") }
+                    icon = { Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null) },
+                    label = { Text("书架") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
@@ -242,61 +248,84 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     ) { innerPadding ->
         Box(modifier = Modifier.padding(innerPadding)) {
             when (selectedTab) {
-                0 -> BackupScreen(
-                    settings = settings,
-                    probeState = probeState,
-                    scanSummary = scanSummary,
-                    isScanning = isScanning,
-                    transferState = transferState,
-                    phoneShareState = phoneShareState,
-                    hasMediaPermissions = hasPermissions,
-                    onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
-                    onProbeConnection = { viewModel.probeConnection() },
-                    onPickPhotosVideos = {
-                        photoVideoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                        )
-                    },
-                    onPickMusic = { musicPicker.launch(arrayOf("audio/*")) },
-                    onPickAnyFiles = { anyFilePicker.launch(arrayOf("*/*")) },
-                    onTogglePhoneShare = { viewModel.togglePhoneShare() },
-                    onToggleAlbumFilter = { viewModel.toggleAlbumFilter(it) },
-                    onToggleAlbumKey = { viewModel.toggleAlbumKey(it) },
-                    onScanOnly = { viewModel.scanLibrary() },
-                    onStartBackup = { viewModel.scanAndStartBackup() },
-                    onPauseTransfer = { viewModel.pauseTransfer() },
-                    onResumeTransfer = { viewModel.resumeTransfer() },
-                    onOpenSettings = { selectedTab = 4 }
-                )
-                1 -> PcFilesScreen(
-                    browserState = pcBrowserState,
-                    onLoadDirectory = { viewModel.loadPcDirectory(it) },
-                    onLoadQuickShares = { viewModel.loadPcQuickShares() },
-                    onOpenVideo = { endpoint, key, title, isQuick ->
-                        fun episode(path: String, name: String, size: Long) = Episode(
-                            viewModel.buildMediaUrl(endpoint, path, isQuick), name,
-                            "${pcBrowserState.pcId}:$isQuick:$size:$path"
-                        )
-                        val candidates = if (isQuick) pcBrowserState.quickShares.map { episode(it.id, it.name, it.size) }
-                        else pcBrowserState.files.filterNot { it.isDir }.map { episode(it.path, it.name, it.size) }
-                        val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
-                        val selected = candidates.firstOrNull { it.url == url } ?: episode(key, title, 0)
-                        val playlist = if (title.substringAfterLast('.').lowercase() in VIDEO_EXTS)
-                            candidates.filter { it.title.substringAfterLast('.').lowercase() in VIDEO_EXTS }
-                        else listOf(selected)
-                        VideoPlayerActivity.launch(context, selected, playlist)
-                    },
-                    onOpenComic = { endpoint, relPath ->
+                0 -> if (showPcFilesSubScreen) {
+                    PcFilesScreen(
+                        browserState = pcBrowserState,
+                        messagesState = messagesState,
+                        initialSection = pcFilesInitialSection,
+                        onLoadDirectory = { viewModel.loadPcDirectory(it) },
+                        onLoadQuickShares = { viewModel.loadPcQuickShares() },
+                        onPollMessages = { viewModel.pollMessages(it) },
+                        onSendMessage = { viewModel.sendTextMessage(it) },
+                        onOpenVideo = { endpoint, key, title, isQuick ->
+                            fun episode(path: String, name: String, size: Long) = Episode(
+                                viewModel.buildMediaUrl(endpoint, path, isQuick), name,
+                                "${pcBrowserState.pcId}:$isQuick:$size:$path"
+                            )
+                            val candidates = if (isQuick) pcBrowserState.quickShares.map { episode(it.id, it.name, it.size) }
+                            else pcBrowserState.files.filterNot { it.isDir }.map { episode(it.path, it.name, it.size) }
+                            val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
+                            val selected = candidates.firstOrNull { it.url == url } ?: episode(key, title, 0)
+                            val playlist = if (title.substringAfterLast('.').lowercase() in VIDEO_EXTS)
+                                candidates.filter { it.title.substringAfterLast('.').lowercase() in VIDEO_EXTS }
+                            else listOf(selected)
+                            VideoPlayerActivity.launch(context, selected, playlist)
+                        },
+                        onOpenComic = { endpoint, relPath ->
+                            ComicReaderActivity.launch(context, endpoint, relPath, pcBrowserState.pcId)
+                        },
+                        onOpenImage = { endpoint, key, title, isQuick ->
+                            val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
+                            ImageViewerActivity.launch(context, url, title)
+                        },
+                        recycling = viewModel.recycling.collectAsStateWithLifecycle().value,
+                        authorized = pcBrowserState.recycleAuthorized,
+                        onRecycle = viewModel::recyclePcFile,
+                        onDownload = viewModel::enqueueDownloads
+                    )
+                } else {
+                    BackupScreen(
+                        settings = settings,
+                        probeState = probeState,
+                        messagesState = messagesState,
+                        scanSummary = scanSummary,
+                        isScanning = isScanning,
+                        transferState = transferState,
+                        phoneShareState = phoneShareState,
+                        hasMediaPermissions = hasPermissions,
+                        onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
+                        onProbeConnection = { viewModel.probeConnection() },
+                        onOpenPcFiles = {
+                            pcFilesInitialSection = PcFilesSection.FILES
+                            showPcFilesSubScreen = true
+                        },
+                        onOpenMessages = {
+                            pcFilesInitialSection = PcFilesSection.MESSAGES
+                            showPcFilesSubScreen = true
+                        },
+                        onPickPhotosVideos = {
+                            photoVideoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        },
+                        onPickMusic = { musicPicker.launch(arrayOf("audio/*")) },
+                        onPickAnyFiles = { anyFilePicker.launch(arrayOf("*/*")) },
+                        onTogglePhoneShare = { viewModel.togglePhoneShare() },
+                        onToggleAlbumFilter = { viewModel.toggleAlbumFilter(it) },
+                        onToggleAlbumKey = { viewModel.toggleAlbumKey(it) },
+                        onScanOnly = { viewModel.scanLibrary() },
+                        onStartBackup = { viewModel.scanAndStartBackup() },
+                        onPauseTransfer = { viewModel.pauseTransfer() },
+                        onResumeTransfer = { viewModel.resumeTransfer() },
+                        onOpenSettings = { selectedTab = 4 }
+                    )
+                }
+                1 -> BookshelfScreen(
+                    browser = pcBrowserState,
+                    onBack = null,
+                    open = { endpoint, relPath ->
                         ComicReaderActivity.launch(context, endpoint, relPath, pcBrowserState.pcId)
-                    },
-                    onOpenImage = { endpoint, key, title, isQuick ->
-                        val url = viewModel.buildMediaUrl(endpoint, key, isQuick)
-                        ImageViewerActivity.launch(context, url, title)
-                    },
-                    recycling = viewModel.recycling.collectAsStateWithLifecycle().value,
-                    authorized = pcBrowserState.recycleAuthorized,
-                    onRecycle = viewModel::recyclePcFile,
-                    onDownload = viewModel::enqueueDownloads
+                    }
                 )
                 2 -> QueueScreen(
                     allTasks = tasks,
@@ -308,41 +337,37 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                     onDeleteTask = { viewModel.deleteTask(it) },
                     onClearFinished = { viewModel.clearFinishedTasks() }
                 )
-                3 -> if (showMessagesSubScreen) {
-                    MessagesScreen(
-                        state = messagesState,
-                        onPoll = { viewModel.pollMessages(it) },
-                        onSend = { viewModel.sendTextMessage(it) }
-                    )
-                } else {
-                    ToolboxScreen(
-                        settings = settings,
-                        onOpenMessages = { showMessagesSubScreen = true },
-                        onOpenNezha = {
-                            WebToolActivity.launch(
-                                context = context,
-                                url = settings.nezhaUrl,
-                                title = "哪吒 v1 监控",
-                                cfClientId = settings.cfAccessClientId,
-                                cfClientSecret = settings.cfAccessClientSecret
-                            )
-                        },
-                        onOpenNezhaConfig = { selectedTab = 4 },
-                        onOpenCustomTool = { tool ->
-                            WebToolActivity.launch(
-                                context = context,
-                                url = tool.url,
-                                title = tool.title,
-                                cfClientId = if (tool.useCfAccess) settings.cfAccessClientId else "",
-                                cfClientSecret = if (tool.useCfAccess) settings.cfAccessClientSecret else ""
-                            )
-                        },
-                        onAddCustomTool = { title, url, useCf ->
-                            viewModel.addCustomWebTool(title, url, useCf)
-                        },
-                        onDeleteCustomTool = { viewModel.deleteCustomWebTool(it) }
-                    )
-                }
+                3 -> ToolboxScreen(
+                    settings = settings,
+                    onOpenMessages = {
+                        pcFilesInitialSection = PcFilesSection.MESSAGES
+                        showPcFilesSubScreen = true
+                        selectedTab = 0
+                    },
+                    onOpenNezha = {
+                        WebToolActivity.launch(
+                            context = context,
+                            url = settings.nezhaUrl,
+                            title = "哪吒 v1 监控",
+                            cfClientId = settings.cfAccessClientId,
+                            cfClientSecret = settings.cfAccessClientSecret
+                        )
+                    },
+                    onOpenNezhaConfig = { selectedTab = 4 },
+                    onOpenCustomTool = { tool ->
+                        WebToolActivity.launch(
+                            context = context,
+                            url = tool.url,
+                            title = tool.title,
+                            cfClientId = if (tool.useCfAccess) settings.cfAccessClientId else "",
+                            cfClientSecret = if (tool.useCfAccess) settings.cfAccessClientSecret else ""
+                        )
+                    },
+                    onAddCustomTool = { title, url, useCf ->
+                        viewModel.addCustomWebTool(title, url, useCf)
+                    },
+                    onDeleteCustomTool = { viewModel.deleteCustomWebTool(it) }
+                )
                 else -> SettingsScreen(
                     settings = settings,
                     probeState = probeState,

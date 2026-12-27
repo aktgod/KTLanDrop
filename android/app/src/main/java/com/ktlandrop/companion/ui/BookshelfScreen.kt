@@ -55,7 +55,11 @@ internal class Bookshelf(context: Context, pc: String) {
 }
 
 @Composable
-internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: (String, String) -> Unit) {
+internal fun BookshelfScreen(
+    browser: PcBrowserState,
+    onBack: (() -> Unit)? = null,
+    open: (String, String) -> Unit
+) {
     val context = LocalContext.current
     val api = (context.applicationContext as KTLanDropApp).apiClient
     val endpoint = browser.activeEndpoint.trimEnd('/')
@@ -107,6 +111,11 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
     }
     LaunchedEffect(endpoint, refresh) {
         if (refresh == 0) return@LaunchedEffect
+        if (endpoint.isBlank()) {
+            busy = false
+            message = "尚未连接电脑，请在「传输」页确认电脑连接后刷新"
+            return@LaunchedEffect
+        }
         busy = true
         message = ""
         try {
@@ -168,8 +177,16 @@ internal fun BookshelfScreen(browser: PcBrowserState, onBack: () -> Unit, open: 
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回电脑文件") }
-            Text("我的书架", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            if (onBack != null) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回电脑文件") }
+                Text("我的书架", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            } else {
+                Text(
+                    "同步电脑漫画库",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.onSurfaceVariant
+                )
+            }
             Spacer(Modifier.weight(1f))
             Text("${visible.size} 本", color = colors.onSurfaceVariant)
             IconButton(onClick = { manual = true; refresh++ }, enabled = !busy && changing == null) {
