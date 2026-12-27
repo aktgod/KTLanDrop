@@ -138,7 +138,7 @@ fun PcFilesScreen(
                     section = PcFilesSection.FILES
                     onLoadDirectory(browserState.currentDir)
                 },
-                label = { Text("共享目录") }
+                label = { Text("共享目录", maxLines = 1, softWrap = false) }
             )
             FilterChip(
                 selected = section == PcFilesSection.QUICK_SHARES,
@@ -146,24 +146,14 @@ fun PcFilesScreen(
                     section = PcFilesSection.QUICK_SHARES
                     onLoadQuickShares()
                 },
-                label = { Text("快捷分享") }
+                label = { Text("快捷分享", maxLines = 1, softWrap = false) }
             )
             FilterChip(
                 selected = section == PcFilesSection.MESSAGES,
                 onClick = { section = PcFilesSection.MESSAGES },
-                label = { Text("文本互传") }
+                label = { Text("文本互传", maxLines = 1, softWrap = false) }
             )
             Spacer(Modifier.weight(1f))
-            if (hasComicContentInDir && browserState.activeEndpoint.isNotBlank() && browserState.currentDir.isNotBlank()) {
-                FilledTonalButton(
-                    onClick = { onOpenComic(browserState.activeEndpoint, browserState.currentDir) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("漫画阅读")
-                }
-            }
             IconButton(onClick = {
                 when (section) {
                     PcFilesSection.FILES -> onLoadDirectory(browserState.currentDir)
@@ -186,7 +176,7 @@ fun PcFilesScreen(
             return
         }
 
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             if (selecting) {
                 TextButton(onClick = { selecting = false; selected.clear() }) { Text("取消") }
                 TextButton(onClick = {
@@ -200,6 +190,16 @@ fun PcFilesScreen(
                     selected.clear()
                 }) { Text("下载 · ${selected.size}") }
             } else {
+                if (hasComicContentInDir && browserState.activeEndpoint.isNotBlank() && browserState.currentDir.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = { onOpenComic(browserState.activeEndpoint, browserState.currentDir) },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("漫画阅读", maxLines = 1, softWrap = false)
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 TextButton(enabled = files.isNotEmpty() && !browserState.loading && browserState.error == null,
                     onClick = { selecting = true }) { Text("批量下载") }

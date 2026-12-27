@@ -189,10 +189,13 @@ fun BackupScreen(
                                         else -> "未配置电脑"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 if (probeState.info != null) {
-                                    Spacer(Modifier.width(8.dp))
+                                    Spacer(Modifier.width(6.dp))
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.secondaryContainer
@@ -201,6 +204,8 @@ fun BackupScreen(
                                             text = if (probeState.info.isTailscale) "Tailscale" else "局域网",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                         )
                                     }
@@ -222,13 +227,16 @@ fun BackupScreen(
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = {
-                            if (settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank()) {
-                                onOpenSettings()
-                            } else {
-                                onProbeConnection()
-                            }
-                        }) {
+                        IconButton(
+                            onClick = {
+                                if (settings.lanEndpoint.isBlank() && settings.tailscaleEndpoint.isBlank()) {
+                                    onOpenSettings()
+                                } else {
+                                    onProbeConnection()
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "探测连接")
                         }
                         Icon(
