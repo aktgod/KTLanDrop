@@ -74,7 +74,10 @@ enum class PcFilesSection {
 fun PcFilesScreen(
     browserState: PcBrowserState,
     messagesState: MessagesUiState,
-    initialSection: PcFilesSection = PcFilesSection.FILES,
+    section: PcFilesSection = PcFilesSection.FILES,
+    onSectionChange: (PcFilesSection) -> Unit = {},
+    selecting: Boolean = false,
+    onSelectingChange: (Boolean) -> Unit = {},
     onLoadDirectory: (String) -> Unit,
     onLoadQuickShares: () -> Unit,
     onPollMessages: (Boolean) -> Unit,
@@ -87,20 +90,22 @@ fun PcFilesScreen(
     onRecycle: (PcFileItem, String) -> Unit,
     onDownload: (List<PcFileItem>, Boolean) -> Unit
 ) {
-    var section by remember(initialSection) { mutableStateOf(initialSection) }
     val quick = section == PcFilesSection.QUICK_SHARES
     val files = remember(browserState, quick) {
         if (quick) browserState.quickShares.map { PcFileItem(it.name, it.id, false, it.size) }
         else browserState.files.filterNot { it.isDir }
     }
-    var selecting by remember(browserState, section) { mutableStateOf(false) }
     val selected = remember(browserState, section) { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(browserState.currentDir, section) {
+        selected.clear()
+        if (selecting) onSelectingChange(false)
+    }
     var pending by remember(browserState) { mutableStateOf<PcFileItem?>(null) }
     pending?.let { file ->
         RecycleDialog(file, authorized, recycling, dismiss = { pending = null }, onRecycle = onRecycle)
     }
     BackHandler(enabled = selecting) {
-        selecting = false
+        onSelectingChange(false)
         selected.clear()
     }
     LaunchedEffect(section) {
@@ -122,6 +127,8 @@ fun PcFilesScreen(
     val hasComicContentInDir = section == PcFilesSection.FILES && browserState.files.any { f ->
         !f.isDir && (extOf(f.name) in IMAGE_EXTS || extOf(f.name) in COMIC_EXTS)
     }
+    val showComicButton = !selecting && hasComicContentInDir &&
+        browserState.activeEndpoint.isNotBlank() && browserState.currentDir.isNotBlank()
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Mode switch + refresh
@@ -135,7 +142,7 @@ fun PcFilesScreen(
             FilterChip(
                 selected = section == PcFilesSection.FILES,
                 onClick = {
-                    section = PcFilesSection.FILES
+                    onSectionChange(PcFilesSection.FILES)
                     onLoadDirectory(browserState.currentDir)
                 },
                 label = { Text("共享目录", maxLines = 1, softWrap = false) }
@@ -143,14 +150,14 @@ fun PcFilesScreen(
             FilterChip(
                 selected = section == PcFilesSection.QUICK_SHARES,
                 onClick = {
-                    section = PcFilesSection.QUICK_SHARES
+                    onSectionChange(PcFilesSection.QUICK_SHARES)
                     onLoadQuickShares()
                 },
                 label = { Text("快捷分享", maxLines = 1, softWrap = false) }
             )
             FilterChip(
                 selected = section == PcFilesSection.MESSAGES,
-                onClick = { section = PcFilesSection.MESSAGES },
+                onClick = { onSectionChange(PcFilesSection.MESSAGES) },
                 label = { Text("文本互传", maxLines = 1, softWrap = false) }
             )
             Spacer(Modifier.weight(1f))
@@ -176,9 +183,9 @@ fun PcFilesScreen(
             return
         }
 
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (selecting) {
-                TextButton(onClick = { selecting = false; selected.clear() }) { Text("取消") }
+        if (selecting) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { onSelectingChange(false); selected.clear() }) { Text("取消") }
                 TextButton(onClick = {
                     if (selected.size == files.size) selected.clear()
                     else files.forEach { selected[it.path] = true }
@@ -186,23 +193,20 @@ fun PcFilesScreen(
                 Spacer(Modifier.weight(1f))
                 FilledTonalButton(enabled = selected.isNotEmpty(), onClick = {
                     onDownload(files.filter { it.path in selected }, quick)
-                    selecting = false
+                    onSelectingChange(false)
                     selected.clear()
                 }) { Text("下载 · ${selected.size}") }
-            } else {
-                if (hasComicContentInDir && browserState.activeEndpoint.isNotBlank() && browserState.currentDir.isNotBlank()) {
-                    FilledTonalButton(
-                        onClick = { onOpenComic(browserState.activeEndpoint, browserState.currentDir) },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("漫画阅读", maxLines = 1, softWrap = false)
-                    }
+            }
+        } else if (showComicButton) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(
+                    onClick = { onOpenComic(browserState.activeEndpoint, browserState.currentDir) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("漫画阅读", maxLines = 1, softWrap = false)
                 }
-                Spacer(Modifier.weight(1f))
-                TextButton(enabled = files.isNotEmpty() && !browserState.loading && browserState.error == null,
-                    onClick = { selecting = true }) { Text("批量下载") }
             }
         }
 

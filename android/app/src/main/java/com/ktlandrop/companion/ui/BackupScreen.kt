@@ -1,8 +1,5 @@
 package com.ktlandrop.companion.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,7 +16,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -27,7 +23,6 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PermMedia
@@ -45,7 +40,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -59,7 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,7 +65,6 @@ import com.ktlandrop.companion.transfer.TransferRuntimeState
 fun BackupScreen(
     settings: CompanionSettings,
     probeState: ConnectionProbeState,
-    messagesState: MessagesUiState,
     scanSummary: ScanSummary,
     isScanning: Boolean,
     transferState: TransferRuntimeState,
@@ -81,7 +73,6 @@ fun BackupScreen(
     onRequestPermissions: () -> Unit,
     onProbeConnection: () -> Unit,
     onOpenPcFiles: () -> Unit,
-    onOpenMessages: () -> Unit,
     onPickPhotosVideos: () -> Unit,
     onPickMusic: () -> Unit,
     onPickAnyFiles: () -> Unit,
@@ -94,7 +85,6 @@ fun BackupScreen(
     onResumeTransfer: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val context = LocalContext.current
     var showAlbums by remember { mutableStateOf(false) }
 
     Column(
@@ -308,80 +298,6 @@ fun BackupScreen(
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // 1.5 Latest text transfer preview card (quick copy & direct jump to PC Messages tab)
-        val latestMsg = messagesState.messages.lastOrNull()
-        OutlinedCard(
-            onClick = onOpenMessages,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Chat,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(8.dp)
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "文本互传",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (latestMsg != null) {
-                            Spacer(Modifier.width(8.dp))
-                            val senderLabel = if (latestMsg.sender.equals("PC", ignoreCase = true)) "来自电脑" else "手机发送"
-                            Text(
-                                text = "$senderLabel · ${latestMsg.time}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = latestMsg?.text ?: "暂无新消息，点此与电脑收发文字或链接",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (latestMsg != null) MaterialTheme.colorScheme.onSurface
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (latestMsg != null) {
-                    IconButton(onClick = {
-                        val cm = context.getSystemService(ClipboardManager::class.java)
-                        cm?.setPrimaryClip(ClipData.newPlainText("KTLanDrop", latestMsg.text))
-                        Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-                    }) {
-                        Icon(
-                            Icons.Rounded.ContentCopy,
-                            contentDescription = "复制最新消息"
-                        )
-                    }
-                } else {
-                    Icon(
-                        Icons.Rounded.ChevronRight,
-                        contentDescription = "打开文本互传",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }

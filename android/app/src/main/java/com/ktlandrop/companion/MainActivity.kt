@@ -28,6 +28,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -93,9 +94,10 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showPcFilesSubScreen by remember { mutableStateOf(false) }
-    var pcFilesInitialSection by remember { mutableStateOf(PcFilesSection.FILES) }
+    var pcFilesSection by remember { mutableStateOf(PcFilesSection.FILES) }
+    var pcFilesSelecting by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = selectedTab == 0 && showPcFilesSubScreen) {
+    BackHandler(enabled = selectedTab == 0 && showPcFilesSubScreen && !pcFilesSelecting) {
         showPcFilesSubScreen = false
     }
 
@@ -188,7 +190,10 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
             TopAppBar(
                 navigationIcon = {
                     if (selectedTab == 0 && showPcFilesSubScreen) {
-                        IconButton(onClick = { showPcFilesSubScreen = false }) {
+                        IconButton(onClick = {
+                            pcFilesSelecting = false
+                            showPcFilesSubScreen = false
+                        }) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回传输")
                         }
                     }
@@ -204,6 +209,20 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                             else -> "连接与设置"
                         }
                     )
+                },
+                actions = {
+                    if (selectedTab == 0 && showPcFilesSubScreen && !pcFilesSelecting && !pcBrowserState.loading && pcBrowserState.error == null) {
+                        val hasDownloadableFiles = when (pcFilesSection) {
+                            PcFilesSection.FILES -> pcBrowserState.files.any { !it.isDir }
+                            PcFilesSection.QUICK_SHARES -> pcBrowserState.quickShares.isNotEmpty()
+                            PcFilesSection.MESSAGES -> false
+                        }
+                        if (hasDownloadableFiles) {
+                            TextButton(onClick = { pcFilesSelecting = true }) {
+                                Text("批量下载")
+                            }
+                        }
+                    }
                 }
             )
         },
@@ -213,7 +232,10 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = {
-                        if (selectedTab == 0) showPcFilesSubScreen = false
+                        if (selectedTab == 0) {
+                            pcFilesSelecting = false
+                            showPcFilesSubScreen = false
+                        }
                         selectedTab = 0
                     },
                     icon = { Icon(Icons.Rounded.Backup, contentDescription = null) },
@@ -252,7 +274,13 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                     PcFilesScreen(
                         browserState = pcBrowserState,
                         messagesState = messagesState,
-                        initialSection = pcFilesInitialSection,
+                        section = pcFilesSection,
+                        onSectionChange = {
+                            pcFilesSelecting = false
+                            pcFilesSection = it
+                        },
+                        selecting = pcFilesSelecting,
+                        onSelectingChange = { pcFilesSelecting = it },
                         onLoadDirectory = { viewModel.loadPcDirectory(it) },
                         onLoadQuickShares = { viewModel.loadPcQuickShares() },
                         onPollMessages = { viewModel.pollMessages(it) },
@@ -287,7 +315,6 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                     BackupScreen(
                         settings = settings,
                         probeState = probeState,
-                        messagesState = messagesState,
                         scanSummary = scanSummary,
                         isScanning = isScanning,
                         transferState = transferState,
@@ -296,11 +323,8 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                         onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
                         onProbeConnection = { viewModel.probeConnection() },
                         onOpenPcFiles = {
-                            pcFilesInitialSection = PcFilesSection.FILES
-                            showPcFilesSubScreen = true
-                        },
-                        onOpenMessages = {
-                            pcFilesInitialSection = PcFilesSection.MESSAGES
+                            pcFilesSelecting = false
+                            pcFilesSection = PcFilesSection.FILES
                             showPcFilesSubScreen = true
                         },
                         onPickPhotosVideos = {
@@ -340,7 +364,8 @@ private fun CompanionRoot(viewModel: CompanionViewModel) {
                 3 -> ToolboxScreen(
                     settings = settings,
                     onOpenMessages = {
-                        pcFilesInitialSection = PcFilesSection.MESSAGES
+                        pcFilesSelecting = false
+                        pcFilesSection = PcFilesSection.MESSAGES
                         showPcFilesSubScreen = true
                         selectedTab = 0
                     },
